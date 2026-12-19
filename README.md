@@ -20,19 +20,17 @@ Key results from the paper:
 - **Collective variable updates** — long-range order enables the system to explore the solution space efficiently
 - Successfully solved all tested competition instances from the 2017 and 2018 SAT Competition Random Tracks within the 5000-second timeout
 
-## SAT Competition 2026
+## SAT Competition
 
-SpinSAT targets the **Experimental Track** of the [International SAT Competition 2026](https://satcompetition.github.io/2026/). This track is designed for solvers using unconventional techniques not yet supported by certificate generation — a natural fit for a physics-inspired ODE solver.
+SpinSAT was not entered in the 2026 competition. It now targets the **Experimental Track** of the International SAT Competition 2027; until the 2027 rules are posted, it follows the [2026 rules](https://satcompetition.github.io/2026/). This track is designed for solvers using unconventional techniques not yet supported by certificate generation — a natural fit for a physics-inspired ODE solver.
 
 - **Track**: Experimental (no UNSAT proof certificates required)
 - **Timeout**: 5000 seconds per instance
 - **Environment**: Ubuntu 24.04, Intel Xeon Platinum 8368, 32 GB RAM, single-threaded
 - **Solver type**: Hybrid DMM-CaDiCaL (ODE solver for SAT + CDCL fallback for UNSAT detection)
 
-### Key Deadlines
-- **April 19, 2026**: Solver registration + benchmark submission
-- **April 26, 2026**: Solver code submission
-- **May 17, 2026**: System description document
+### Deadlines
+The 2027 deadlines will be posted at [satcompetition.github.io](https://satcompetition.github.io/). In 2026, solvers and benchmarks were due in late April and the system description in mid-May.
 
 ## How It Works
 
@@ -114,14 +112,14 @@ python3 scripts/compare_results.py --by-size
 
 ## Competition Submission TODO
 
-- [ ] Register at organizers@satcompetition.org (deadline: April 19, 2026)
-- [ ] Submit 20 benchmark instances (deadline: April 19, 2026)
+- [ ] Register at organizers@satcompetition.org
+- [ ] Submit 20 benchmark instances
   - [ ] Verify no instance solvable by MiniSat in under 60s (competition requirement)
   - [ ] Verify all solvable by SpinSAT within 1 hour
-- [ ] Final solver code submission (deadline: April 26, 2026)
-- [ ] System description document, 1-2 pages, IEEE Proceedings style PDF (deadline: May 17, 2026)
+- [ ] Final solver code submission
+- [ ] System description document, 1-2 pages, IEEE Proceedings style PDF
 - [ ] Test solver in competition Docker image (`registry.gitlab.com/sosy-lab/benchmarking/competition-scripts/user:latest`)
-- [ ] Make repository public after submission deadline
+- [x] Make the repository public
 
 ## Versioning & Releases
 
