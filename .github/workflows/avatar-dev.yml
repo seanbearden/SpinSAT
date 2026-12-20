@@ -168,7 +168,13 @@ jobs:
             exit 1
           fi
           echo "model_key=$key" >> "$GITHUB_OUTPUT"
-          echo "ANTHROPIC_BASE_URL=$base" >> "$GITHUB_ENV"
+          if [ -n "$base" ]; then echo "ANTHROPIC_BASE_URL=$base" >> "$GITHUB_ENV"; fi
+          # A Claude key can pass the one-token check and still run out mid-task (credit
+          # balance): keep the Arena key at hand for one retry through the gateway.
+          if [ -z "$base" ] && k=$(gcloud secrets versions access latest --secret=avatar-arena-key --project="$GCP_PROJECT" 2>/dev/null) && [ -n "$k" ]; then
+            echo "::add-mask::$k"
+            echo "arena_key=$k" >> "$GITHUB_OUTPUT"
+          fi
           echo "main_before=$(git rev-parse "origin/${{ github.event.repository.default_branch }}")" >> "$GITHUB_OUTPUT"
 
       # Toolchains for the tests: Python and Node where the repository uses them. Rust is on the
@@ -242,6 +248,7 @@ jobs:
       - name: Develop
         id: develop
         if: steps.gate.outputs.go == 'true'
+        continue-on-error: true
         uses: anthropics/claude-code-action@v1
         with:
           anthropic_api_key: ${{ steps.creds.outputs.model_key }}
@@ -255,6 +262,59 @@ jobs:
             --max-turns ${{ env.MAX_TURNS }}
             --allowedTools "Read,Edit,MultiEdit,Write,Glob,Grep,WebFetch,WebSearch,Bash(git checkout:*),Bash(git switch:*),Bash(git add:*),Bash(git rm:*),Bash(git mv:*),Bash(git commit:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git push -u origin avatar-dev/:*),Bash(git push origin avatar-dev/:*),Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh pr create:*),Bash(gh pr edit:*),Bash(gh pr comment:*),Bash(python:*),Bash(python3:*),Bash(pip install:*),Bash(pytest:*),Bash(ruff:*),Bash(mypy:*),Bash(npm ci:*),Bash(npm install:*),Bash(npm run:*),Bash(npm test:*),Bash(npx:*),Bash(cargo:*),Bash(terraform fmt:*),Bash(terraform validate:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(find:*),Bash(mkdir:*),Bash(cd:*)"
             --disallowedTools "Bash(gh pr merge:*),Bash(gh api:*),Bash(gh secret:*),Bash(gh variable:*),Bash(gh workflow:*),Bash(gh run:*),Bash(gh repo:*),Bash(gh release:*),Bash(gh auth:*),Bash(git push origin main:*),Bash(git push origin HEAD:main:*),Bash(git push -f:*),Bash(git push --force:*),Bash(git push origin --delete:*),Bash(git push origin -d:*),Bash(git remote:*),Bash(git config:*),Bash(gcloud:*),Bash(curl:*),Bash(wget:*),Bash(terraform apply:*),Bash(terraform destroy:*),Bash(env:*),Bash(printenv:*)"
+
+      # Retry once through Arena when the Claude API itself refused the run (credit, key, rate)
+      # and nothing was pushed yet; a task failure is not retried.
+      - name: Why Develop stopped
+        id: why
+        if: steps.gate.outputs.go == 'true' && steps.develop.outcome == 'failure'
+        env:
+          EXECUTION: ${{ steps.develop.outputs.execution_file }}
+          ARENA: ${{ steps.creds.outputs.arena_key != '' }}
+          BRANCH: ${{ steps.gate.outputs.branch }}
+          MODE: ${{ steps.gate.outputs.mode }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          why=""
+          if [ -n "$EXECUTION" ] && [ -f "$EXECUTION" ]; then
+            why=$(jq -r '[.[] | select(.type == "result")] | last | .result // empty' "$EXECUTION" 2>/dev/null | head -c 300)
+          fi
+          echo "::warning::Claude API run stopped: ${why:-no message}"
+          pushed=0
+          gh api "repos/$GITHUB_REPOSITORY/branches/$BRANCH" --silent 2>/dev/null && pushed=1
+          if [ "$ARENA" = true ] && [ "$MODE" = new ] && [ "$pushed" = 0 ] \
+            && printf '%s' "$why" | grep -qiE 'credit balance|api key|authentication|rate limit|overloaded|api error'; then
+            echo "retry=true" >> "$GITHUB_OUTPUT"
+            echo "Retrying through the Arena gateway."
+          fi
+
+      - name: Develop (Arena)
+        id: develop_arena
+        if: steps.why.outputs.retry == 'true'
+        continue-on-error: true
+        env:
+          ANTHROPIC_BASE_URL: https://api.arena.ai
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ steps.creds.outputs.arena_key }}
+          settings: '{"env": {"ANTHROPIC_SMALL_FAST_MODEL": "claude-haiku-5-5", "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT": "1"}}'
+          github_token: ${{ steps.creds.outputs.token }}
+          bot_name: ai-seanbearden
+          bot_id: "280833686"
+          prompt: ${{ steps.prompt.outputs.text }}
+          claude_args: |
+            --model ${{ steps.gate.outputs.model }}
+            --max-turns ${{ env.MAX_TURNS }}
+            --allowedTools "Read,Edit,MultiEdit,Write,Glob,Grep,WebFetch,WebSearch,Bash(git checkout:*),Bash(git switch:*),Bash(git add:*),Bash(git rm:*),Bash(git mv:*),Bash(git commit:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git push -u origin avatar-dev/:*),Bash(git push origin avatar-dev/:*),Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh pr create:*),Bash(gh pr edit:*),Bash(gh pr comment:*),Bash(python:*),Bash(python3:*),Bash(pip install:*),Bash(pytest:*),Bash(ruff:*),Bash(mypy:*),Bash(npm ci:*),Bash(npm install:*),Bash(npm run:*),Bash(npm test:*),Bash(npx:*),Bash(cargo:*),Bash(terraform fmt:*),Bash(terraform validate:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(find:*),Bash(mkdir:*),Bash(cd:*)"
+            --disallowedTools "Bash(gh pr merge:*),Bash(gh api:*),Bash(gh secret:*),Bash(gh variable:*),Bash(gh workflow:*),Bash(gh run:*),Bash(gh repo:*),Bash(gh release:*),Bash(gh auth:*),Bash(git push origin main:*),Bash(git push origin HEAD:main:*),Bash(git push -f:*),Bash(git push --force:*),Bash(git push origin --delete:*),Bash(git push origin -d:*),Bash(git remote:*),Bash(git config:*),Bash(gcloud:*),Bash(curl:*),Bash(wget:*),Bash(terraform apply:*),Bash(terraform destroy:*),Bash(env:*),Bash(printenv:*)"
+
+      - name: Outcome
+        if: steps.gate.outputs.go == 'true'
+        env:
+          FIRST: ${{ steps.develop.outcome }}
+          RETRY: ${{ steps.develop_arena.outcome }}
+        run: '[ "$FIRST" = success ] || [ "$RETRY" = success ]'
 
       # A tripwire, not a lock (the lock is branch protection): no commit that ai-seanbearden
       # itself committed may reach the default branch. Sean's merges of its pull requests are
@@ -279,7 +339,7 @@ jobs:
         if: failure() && steps.gate.outputs.go == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          EXECUTION: ${{ steps.develop.outputs.execution_file }}
+          EXECUTION: ${{ steps.develop_arena.outputs.execution_file || steps.develop.outputs.execution_file }}
         run: |
           # Claude Code's own last words (e.g. an API error), so the cause is in the log.
           why=""
