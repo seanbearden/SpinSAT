@@ -121,6 +121,8 @@ jobs:
       - name: Credentials
         id: creds
         if: steps.gate.outputs.go == 'true'
+        env:
+          MODEL: ${{ steps.gate.outputs.model }}
         run: |
           set -euo pipefail
           echo 'gha-creds-*.json' >> .git/info/exclude
@@ -136,19 +138,35 @@ jobs:
           token=$(gcloud secrets versions access latest --secret=avatar-dev-token --project="$GCP_PROJECT")
           echo "::add-mask::$token"
           echo "token=$token" >> "$GITHUB_OUTPUT"
-          # The model: Claude's API directly if its key exists, else Arena's gateway, which speaks
-          # the same API (https://platform.arena.ai/docs/claude-code).
-          if key=$(gcloud secrets versions access latest --secret=avatar-anthropic-key --project="$GCP_PROJECT" 2>/dev/null) && [ -n "$key" ]; then
-            base=""
-            echo "Model: Claude API"
-          elif key=$(gcloud secrets versions access latest --secret=avatar-arena-key --project="$GCP_PROJECT" 2>/dev/null) && [ -n "$key" ]; then
-            base="https://api.arena.ai"
-            echo "Model: Arena gateway"
-          else
-            echo "::error::No model key: save avatar-anthropic-key or avatar-arena-key in Secret Manager."
+          # The model: Claude's API directly if its key exists and answers, else Arena's gateway,
+          # which speaks the same API (https://platform.arena.ai/docs/claude-code). A one-token
+          # call checks each key first, so a dead key falls through and the log says why.
+          probe() { # $1 key, $2 base URL; prints the HTTP status, error text to the log
+            local out code
+            out=$(mktemp)
+            code=$(curl -sS -o "$out" -w '%{http_code}' --max-time 60 "${2:-https://api.anthropic.com}/v1/messages" \
+              -H "x-api-key: $1" -H "anthropic-version: 2023-06-01" -H "content-type: application/json" \
+              -d "{\"model\": \"$MODEL\", \"max_tokens\": 1, \"messages\": [{\"role\": \"user\", \"content\": \"ok\"}]}" || echo 000)
+            if [ "$code" != 200 ]; then
+              echo "::warning::${2:-Claude API} answered $code: $(jq -r '.error.type + ": " + .error.message' "$out" 2>/dev/null | head -c 300)"
+            fi
+            rm -f "$out"
+            [ "$code" = 200 ]
+          }
+          key=""
+          base=""
+          if k=$(gcloud secrets versions access latest --secret=avatar-anthropic-key --project="$GCP_PROJECT" 2>/dev/null) && [ -n "$k" ]; then
+            echo "::add-mask::$k"
+            if probe "$k" ""; then key=$k; echo "Model: Claude API"; fi
+          fi
+          if [ -z "$key" ] && k=$(gcloud secrets versions access latest --secret=avatar-arena-key --project="$GCP_PROJECT" 2>/dev/null) && [ -n "$k" ]; then
+            echo "::add-mask::$k"
+            if probe "$k" "https://api.arena.ai"; then key=$k; base="https://api.arena.ai"; echo "Model: Arena gateway"; fi
+          fi
+          if [ -z "$key" ]; then
+            echo "::error::No working model key for $MODEL: avatar-anthropic-key and avatar-arena-key are missing or refused (see warnings above)."
             exit 1
           fi
-          echo "::add-mask::$key"
           echo "model_key=$key" >> "$GITHUB_OUTPUT"
           echo "ANTHROPIC_BASE_URL=$base" >> "$GITHUB_ENV"
           echo "main_before=$(git rev-parse "origin/${{ github.event.repository.default_branch }}")" >> "$GITHUB_OUTPUT"
@@ -222,6 +240,7 @@ jobs:
         id: prompt
 
       - name: Develop
+        id: develop
         if: steps.gate.outputs.go == 'true'
         uses: anthropics/claude-code-action@v1
         with:
@@ -260,6 +279,13 @@ jobs:
         if: failure() && steps.gate.outputs.go == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          EXECUTION: ${{ steps.develop.outputs.execution_file }}
         run: |
+          # Claude Code's own last words (e.g. an API error), so the cause is in the log.
+          why=""
+          if [ -n "$EXECUTION" ] && [ -f "$EXECUTION" ]; then
+            why=$(jq -r '[.[] | select(.type == "result")] | last | .result // empty' "$EXECUTION" 2>/dev/null | head -c 300)
+            [ -n "$why" ] && echo "::error::Claude Code: $why"
+          fi
           gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body \
             "This run did not finish: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. _Automated: Sean's AI avatar._"
