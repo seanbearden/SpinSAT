@@ -127,6 +127,8 @@ jobs:
           if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "$GOOGLE_APPLICATION_CREDENTIALS" ]; then
             moved="$RUNNER_TEMP/$(basename "$GOOGLE_APPLICATION_CREDENTIALS")"
             mv "$GOOGLE_APPLICATION_CREDENTIALS" "$moved"
+            # GITHUB_ENV reaches later steps only; this step's gcloud calls need the new path too.
+            export GOOGLE_APPLICATION_CREDENTIALS="$moved" CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="$moved" GOOGLE_GHA_CREDS_PATH="$moved"
             for v in GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE GOOGLE_GHA_CREDS_PATH; do
               echo "$v=$moved" >> "$GITHUB_ENV"
             done
@@ -204,6 +206,10 @@ jobs:
               echo "Then reply once with gh pr comment $NUMBER: what you changed, in two or three sentences."
               echo "If he asks a question, answer it in that comment. If he asks you to stop, stop."
             fi
+            echo
+            echo "Never build code that places trades or orders, moves money, or makes purchases without"
+            echo "Sean approving each one. If the task asks for that, post one line saying you won't build"
+            echo "unattended trading or payments, with gh issue comment $NUMBER, and stop: no branch, no PR."
             echo
             echo "Never: push to the default branch, merge, force-push, delete branches, edit .github/,"
             echo "touch secrets or credentials, or change release and version files unless the task asks."
