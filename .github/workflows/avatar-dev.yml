@@ -11,7 +11,8 @@
 # It never merges. Its token (ai-seanbearden, classic, `repo` only) has no `workflow` scope, so it
 # cannot change this file or any other workflow. Only this file on main can sign in to Google
 # Cloud (the avatar-dev pool trusts only `<repo>/.github/workflows/avatar-dev.yml@refs/heads/main`,
-# run by Sean or the avatar); the model runs on Vertex AI in the avatar's project.
+# run by Sean or the avatar). The model key comes from the avatar's Secret Manager: Claude's own
+# API key (avatar-anthropic-key) when there is one, otherwise Arena's gateway (avatar-arena-key).
 name: Avatar dev
 
 on:
@@ -122,6 +123,21 @@ jobs:
           token=$(gcloud secrets versions access latest --secret=avatar-dev-token --project="$GCP_PROJECT")
           echo "::add-mask::$token"
           echo "token=$token" >> "$GITHUB_OUTPUT"
+          # The model: Claude's API directly if its key exists, else Arena's gateway, which speaks
+          # the same API (https://platform.arena.ai/docs/claude-code).
+          if key=$(gcloud secrets versions access latest --secret=avatar-anthropic-key --project="$GCP_PROJECT" 2>/dev/null) && [ -n "$key" ]; then
+            base=""
+            echo "Model: Claude API"
+          elif key=$(gcloud secrets versions access latest --secret=avatar-arena-key --project="$GCP_PROJECT" 2>/dev/null) && [ -n "$key" ]; then
+            base="https://api.arena.ai"
+            echo "Model: Arena gateway"
+          else
+            echo "::error::No model key: save avatar-anthropic-key or avatar-arena-key in Secret Manager."
+            exit 1
+          fi
+          echo "::add-mask::$key"
+          echo "model_key=$key" >> "$GITHUB_OUTPUT"
+          echo "ANTHROPIC_BASE_URL=$base" >> "$GITHUB_ENV"
           echo "main_before=$(git rev-parse "origin/${{ github.event.repository.default_branch }}")" >> "$GITHUB_OUTPUT"
 
       # Toolchains for the tests: Python and Node where the repository uses them. Rust is on the
@@ -191,11 +207,9 @@ jobs:
       - name: Develop
         if: steps.gate.outputs.go == 'true'
         uses: anthropics/claude-code-action@v1
-        env:
-          ANTHROPIC_VERTEX_PROJECT_ID: ${{ env.GCP_PROJECT }}
-          CLOUD_ML_REGION: global
         with:
-          use_vertex: "true"
+          anthropic_api_key: ${{ steps.creds.outputs.model_key }}
+          settings: '{"env": {"ANTHROPIC_SMALL_FAST_MODEL": "claude-haiku-5-5"}}'
           github_token: ${{ steps.creds.outputs.token }}
           bot_name: ai-seanbearden
           bot_id: "280833686"
