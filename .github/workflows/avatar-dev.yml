@@ -51,7 +51,9 @@ jobs:
     env:
       GCP_PROJECT: internet-avatar
       GCP_PROJECT_NUMBER: "198430380589"
-      MODEL: claude-sonnet-5-5
+      # The model that writes the code. Per task: a "Model: <id>" line in the issue (Telegram:
+      # /build <repo> --model <id> <task>). Per repository: the AVATAR_DEV_MODEL variable.
+      DEFAULT_MODEL: ${{ vars.AVATAR_DEV_MODEL || 'claude-opus-5-5' }}
       MAX_TURNS: "80"
       MAX_RUNS_PER_DAY: "4" # per repository; this run counts
       NUMBER: ${{ github.event.issue.number }}
@@ -88,6 +90,15 @@ jobs:
             echo "mode=new" >> "$GITHUB_OUTPUT"
           fi
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          # A "Model: <id>" line in the issue picks the model for this task; else the default.
+          model=$(gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER" --jq '.body // ""' \
+            | sed -n 's/^Model: *\([A-Za-z0-9._:\/@-]\{1,80\}\) *\r\{0,1\}$/\1/p' | head -1)
+          model="${model:-$DEFAULT_MODEL}"
+          if ! [[ "$model" =~ ^[A-Za-z0-9._:/@-]{1,80}$ ]]; then
+            echo "::error::not a model id: $model"; exit 1
+          fi
+          echo "Model: $model"
+          echo "model=$model" >> "$GITHUB_OUTPUT"
           echo "go=true" >> "$GITHUB_OUTPUT"
 
       - if: steps.gate.outputs.go == 'true'
@@ -209,13 +220,13 @@ jobs:
         uses: anthropics/claude-code-action@v1
         with:
           anthropic_api_key: ${{ steps.creds.outputs.model_key }}
-          settings: '{"env": {"ANTHROPIC_SMALL_FAST_MODEL": "claude-haiku-5-5"}}'
+          settings: '{"env": {"ANTHROPIC_SMALL_FAST_MODEL": "claude-haiku-5-5", "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT": "1"}}'
           github_token: ${{ steps.creds.outputs.token }}
           bot_name: ai-seanbearden
           bot_id: "280833686"
           prompt: ${{ steps.prompt.outputs.text }}
           claude_args: |
-            --model ${{ env.MODEL }}
+            --model ${{ steps.gate.outputs.model }}
             --max-turns ${{ env.MAX_TURNS }}
             --allowedTools "Read,Edit,MultiEdit,Write,Glob,Grep,WebFetch,WebSearch,Bash(git checkout:*),Bash(git switch:*),Bash(git add:*),Bash(git rm:*),Bash(git mv:*),Bash(git commit:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git push -u origin avatar-dev/:*),Bash(git push origin avatar-dev/:*),Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh pr create:*),Bash(gh pr edit:*),Bash(gh pr comment:*),Bash(python:*),Bash(python3:*),Bash(pip install:*),Bash(pytest:*),Bash(ruff:*),Bash(mypy:*),Bash(npm ci:*),Bash(npm install:*),Bash(npm run:*),Bash(npm test:*),Bash(npx:*),Bash(cargo:*),Bash(terraform fmt:*),Bash(terraform validate:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(find:*),Bash(mkdir:*),Bash(cd:*)"
             --disallowedTools "Bash(gh pr merge:*),Bash(gh api:*),Bash(gh secret:*),Bash(gh variable:*),Bash(gh workflow:*),Bash(gh run:*),Bash(gh repo:*),Bash(gh release:*),Bash(gh auth:*),Bash(git push origin main:*),Bash(git push origin HEAD:main:*),Bash(git push -f:*),Bash(git push --force:*),Bash(git push origin --delete:*),Bash(git push origin -d:*),Bash(git remote:*),Bash(git config:*),Bash(gcloud:*),Bash(curl:*),Bash(wget:*),Bash(terraform apply:*),Bash(terraform destroy:*),Bash(env:*),Bash(printenv:*)"
