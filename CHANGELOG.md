@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.5](https://github.com/seanbearden/SpinSAT/compare/v0.5.4...v0.5.5) - 2026-12-20
+
+### Other
+
+- use Opus 5.5 by default in the avatar's dev workflow, model swappable
+- run the avatar's dev workflow on its Arena or Claude key instead of Vertex AI
+
 ## [0.5.4](https://github.com/seanbearden/SpinSAT/compare/v0.5.3...v0.5.4) - 2026-12-20
 
 ### Added
