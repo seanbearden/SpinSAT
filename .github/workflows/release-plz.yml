@@ -24,7 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       releases_created: ${{ steps.release.outputs.releases_created }}
-      tag: ${{ steps.release.outputs.tag }}
+      # release-plz has no `tag` output: the tag is inside the `releases` JSON.
+      tag: ${{ steps.release.outputs.releases_created == 'true' && fromJSON(steps.release.outputs.releases)[0].tag || '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -82,6 +83,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Check the binary is a static Linux executable
+        run: |
+          file target/x86_64-unknown-linux-musl/release/spinsat | tee /dev/stderr | grep -q 'ELF 64-bit.*x86-64'
+          target/x86_64-unknown-linux-musl/release/spinsat --version
+
       - name: Upload assets to release
         uses: softprops/action-gh-release@v2
         with:
@@ -90,3 +96,8 @@ jobs:
             target/x86_64-unknown-linux-musl/release/spinsat
             benchmarks.db
           fail_on_unmatched_files: false
+
+      - name: Fail if the release has no binary
+        run: gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -qx spinsat
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
