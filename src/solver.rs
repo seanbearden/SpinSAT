@@ -114,6 +114,9 @@ impl RestartMode {
 /// added in minor versions.
 pub struct SolverConfig {
     pub timeout_secs: f64,
+    /// Seconds of the time limit already spent before `solve` was called
+    /// (parsing, preprocessing). The solve clock starts this far in.
+    pub time_already_used_secs: f64,
     pub initial_seed: u64,
     pub max_restarts: u32,
     pub stagnation_check_interval: u64,
@@ -154,6 +157,7 @@ impl Default for SolverConfig {
     fn default() -> Self {
         SolverConfig {
             timeout_secs: 5000.0,
+            time_already_used_secs: 0.0,
             initial_seed: 42,
             max_restarts: 1000,
             stagnation_check_interval: 5000,
@@ -245,6 +249,13 @@ fn run_attempt(
     let mut peak_xl_max: f64 = 0.0;
     let mut last_dt: f64 = 0.0;
     let t_start = state.t;
+
+    // How often to read the clock. A step costs time proportional to the
+    // number of literals, so on a large formula `stagnation_check_interval`
+    // steps can take minutes. Read the clock about every two million
+    // literal visits instead, and never less often than the stagnation check.
+    let time_check_interval: u64 = (2_000_000 / formula.total_literals().max(1) as u64)
+        .clamp(1, config.stagnation_check_interval.max(1));
 
     // SER (Switched Evolution Relaxation) state
     let mut ser_active = false;
@@ -345,11 +356,13 @@ fn run_attempt(
             break;
         }
 
+        if step.is_multiple_of(time_check_interval)
+            && start.elapsed().as_secs_f64() >= timeout_deadline
+        {
+            break;
+        }
+
         if step.is_multiple_of(config.stagnation_check_interval) {
-            let elapsed = start.elapsed().as_secs_f64();
-            if elapsed >= timeout_deadline {
-                break;
-            }
 
             let current_unsat = count_unsat(&derivs.c_m);
             if current_unsat < best_unsat {
@@ -492,7 +505,14 @@ fn try_cdcl_handoff(
 
 /// Main solve loop with restarts and strategy-based method selection.
 pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> SolveResult {
-    let start = Instant::now();
+    // Count time spent before this call (parsing, preprocessing) against the
+    // limit, so `timeout_secs` bounds the whole run.
+    let now = Instant::now();
+    let start = now
+        .checked_sub(std::time::Duration::from_secs_f64(
+            config.time_already_used_secs.max(0.0),
+        ))
+        .unwrap_or(now);
     let mut state = DmmState::new(formula, config.initial_seed, params);
     state.init_short_memory(formula);
     let mut derivs = Derivatives::new(formula.num_vars, formula.num_clauses());
@@ -1238,6 +1258,43 @@ mod tests {
             ..Default::default()
         };
         let _ = solve(&mut f, &params, &config);
+    }
+
+    /// x and not-x: no assignment satisfies it, so only the clock can end the run.
+    fn contradiction() -> Formula {
+        Formula::new(1, vec![vec![1], vec![-1]])
+    }
+
+    #[test]
+    fn test_timeout_honored_between_stagnation_checks() {
+        // The stagnation check would come after a billion steps. The clock
+        // must still be read often enough to stop near the limit.
+        let mut f = contradiction();
+        let config = SolverConfig {
+            timeout_secs: 0.2,
+            max_restarts: 0,
+            stagnation_check_interval: 1_000_000_000,
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let result = solve(&mut f, &Params::default(), &config);
+        assert!(matches!(result, SolveResult::Unknown));
+        assert!(t.elapsed().as_secs_f64() < 5.0, "ran {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn test_time_already_used_counts_against_limit() {
+        let mut f = contradiction();
+        let config = SolverConfig {
+            timeout_secs: 30.0,
+            time_already_used_secs: 60.0,
+            max_restarts: 0,
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let result = solve(&mut f, &Params::default(), &config);
+        assert!(matches!(result, SolveResult::Unknown));
+        assert!(t.elapsed().as_secs_f64() < 5.0, "ran {:?}", t.elapsed());
     }
 
     #[test]

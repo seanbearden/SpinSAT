@@ -4,6 +4,7 @@
 //! all timesteps, so preprocessing provides outsized benefit for DMM solvers.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 /// Result of preprocessing: a reduced formula plus the mapping to recover
 /// the full assignment from the reduced solution.
@@ -93,6 +94,8 @@ pub struct PreprocessStats {
     pub self_subsumptions: usize,
     pub bve_eliminations: usize,
     pub failed_literals: usize,
+    /// True when the deadline passed and the remaining passes were skipped.
+    pub stopped_at_deadline: bool,
 }
 
 /// Run the full preprocessing pipeline on raw DIMACS clauses.
@@ -102,6 +105,17 @@ pub struct PreprocessStats {
 /// (>100K clauses), only cheap O(n) passes run; expensive O(n²) passes
 /// are gated by per-technique thresholds.
 pub fn preprocess(num_vars: usize, clauses: Vec<Vec<i32>>) -> PreprocessResult {
+    preprocess_with_deadline(num_vars, clauses, None)
+}
+
+/// Like [`preprocess`], but stops at `deadline`. Every pass leaves the formula
+/// equisatisfiable after each whole step, so stopping between steps is sound:
+/// the result is simply less reduced.
+pub fn preprocess_with_deadline(
+    num_vars: usize,
+    clauses: Vec<Vec<i32>>,
+    deadline: Option<Instant>,
+) -> PreprocessResult {
     /// Skip ALL preprocessing for extremely large instances where even
     /// unit propagation is too slow (assign_var is O(clauses) per assignment).
     /// Threshold: 100K clauses. Unit prop + pure literal each scan all clauses
@@ -122,6 +136,7 @@ pub fn preprocess(num_vars: usize, clauses: Vec<Vec<i32>>) -> PreprocessResult {
     }
 
     let mut state = PreprocessState::new(num_vars, clauses);
+    state.deadline = deadline;
 
     // Phase 1: Core reductions (iterate until fixpoint)
     loop {
@@ -182,6 +197,8 @@ struct PreprocessState {
     /// BVE elimination stack for correct variable reconstruction.
     bve_stack: Vec<BveElimination>,
     stats: PreprocessStats,
+    /// Stop starting new work after this instant.
+    deadline: Option<Instant>,
 }
 
 impl PreprocessState {
@@ -193,6 +210,18 @@ impl PreprocessState {
             assigned: HashMap::new(),
             bve_stack: Vec::new(),
             stats: PreprocessStats::default(),
+            deadline: None,
+        }
+    }
+
+    /// True once the deadline has passed. Records that work was skipped.
+    fn expired(&mut self) -> bool {
+        match self.deadline {
+            Some(d) if Instant::now() >= d => {
+                self.stats.stopped_at_deadline = true;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -222,6 +251,9 @@ impl PreprocessState {
     fn unit_propagate(&mut self) -> bool {
         let mut changed = false;
         loop {
+            if self.expired() {
+                return changed;
+            }
             let mut unit = None;
             for clause in self.clauses.iter() {
                 if let Some(lits) = clause {
@@ -279,6 +311,9 @@ impl PreprocessState {
 
         // Variables in pos but not neg → assign true
         for &var in pos.iter() {
+            if self.expired() {
+                return changed;
+            }
             if !neg.contains(&var) && !self.assigned.contains_key(&var) {
                 self.assign_var(var, true);
                 self.stats.pure_literals += 1;
@@ -288,6 +323,9 @@ impl PreprocessState {
 
         // Variables in neg but not pos → assign false
         for &var in neg.iter() {
+            if self.expired() {
+                return changed;
+            }
             if !pos.contains(&var) && !self.assigned.contains_key(&var) {
                 self.assign_var(var, false);
                 self.stats.pure_literals += 1;
@@ -319,6 +357,9 @@ impl PreprocessState {
         // For each pair, check if shorter subsumes longer
         let mut removed = HashSet::new();
         for i in 0..indices.len() {
+            if self.expired() {
+                return;
+            }
             let idx_a = indices[i];
             if removed.contains(&idx_a) {
                 continue;
@@ -365,6 +406,9 @@ impl PreprocessState {
         while changed {
             changed = false;
             for i in 0..n {
+                if self.expired() {
+                    return;
+                }
                 let clause_a = match &self.clauses[i] {
                     Some(c) => c.clone(),
                     None => continue,
@@ -463,6 +507,9 @@ impl PreprocessState {
         candidates.sort_by_key(|&var| pos_count[var] + neg_count[var]);
 
         for var in candidates {
+            if self.expired() {
+                return;
+            }
             if self.assigned.contains_key(&var) {
                 continue;
             }
@@ -591,6 +638,9 @@ impl PreprocessState {
             .collect();
 
         for var in unassigned {
+            if self.expired() {
+                return;
+            }
             if self.assigned.contains_key(&var) {
                 continue; // May have been assigned by a previous probe
             }
@@ -1013,6 +1063,31 @@ mod tests {
     // ========================================================================
     // Edge cases
     // ========================================================================
+
+    #[test]
+    fn test_deadline_in_the_past_leaves_formula_unreduced() {
+        // A unit clause that would normally propagate and remove everything.
+        let clauses = vec![vec![1], vec![-1, 2], vec![-2, 3]];
+        let past = Instant::now();
+        let result = preprocess_with_deadline(3, clauses.clone(), Some(past));
+        assert!(result.stats.stopped_at_deadline);
+        assert_eq!(result.num_vars, 3);
+        assert_eq!(result.clauses.len(), 3);
+        // The same formula with no deadline is solved outright.
+        let full = preprocess(3, clauses);
+        assert!(!full.stats.stopped_at_deadline);
+        assert_eq!(full.num_vars, 0);
+    }
+
+    #[test]
+    fn test_deadline_result_still_reconstructs_a_model() {
+        let (clauses, solution) = generate_planted_sat(40, 150, 3, 7);
+        let result = preprocess_with_deadline(40, clauses.clone(), Some(Instant::now()));
+        // Unreduced: variables map one to one, so the planted model carries over.
+        let reduced: Vec<bool> = result.var_map.iter().map(|&v| solution[v - 1]).collect();
+        let full = result.reconstruct_assignment(&reduced, 40);
+        assert!(verify_assignment(&clauses, &full));
+    }
 
     #[test]
     fn test_empty_formula() {

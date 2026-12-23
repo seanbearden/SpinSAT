@@ -66,6 +66,11 @@ impl Formula {
         self.clauses.iter().map(|c| c.len()).max().unwrap_or(0)
     }
 
+    /// Total number of literals over all clauses.
+    pub fn total_literals(&self) -> usize {
+        self.clauses.iter().map(|c| c.len()).sum()
+    }
+
     /// Add a clause to the formula (raw 1-based signed literals).
     /// Used for incorporating learned clauses from CaDiCaL.
     pub fn add_clause(&mut self, raw_clause: &[i32]) {
@@ -102,6 +107,7 @@ mod tests {
         assert_eq!(f.num_clauses(), 2);
         assert_eq!(f.clause_width(0), 3);
         assert_eq!(f.clause_width(1), 2);
+        assert_eq!(f.total_literals(), 5);
     }
 
     #[test]
