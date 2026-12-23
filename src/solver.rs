@@ -213,6 +213,10 @@ struct AttemptResult {
     peak_xl_max: f64,
     /// Last adaptive time step used in this attempt.
     final_dt: f64,
+    /// Integration steps taken in this attempt.
+    steps: u64,
+    /// Integration time (sum of dt) covered by this attempt.
+    integration_time: f64,
 }
 
 /// Run one restart attempt with the given method.
@@ -240,6 +244,7 @@ fn run_attempt(
     let mut signal_fired: Option<SignalKind> = None;
     let mut peak_xl_max: f64 = 0.0;
     let mut last_dt: f64 = 0.0;
+    let t_start = state.t;
 
     // SER (Switched Evolution Relaxation) state
     let mut ser_active = false;
@@ -330,6 +335,8 @@ fn run_attempt(
                     signal_fired: None,
                     peak_xl_max,
                     final_dt: last_dt,
+                    steps: step,
+                    integration_time: state.t - t_start,
                 };
             }
         }
@@ -374,6 +381,8 @@ fn run_attempt(
         signal_fired,
         peak_xl_max,
         final_dt: last_dt,
+        steps: step,
+        integration_time: state.t - t_start,
     }
 }
 
@@ -537,6 +546,10 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
     let mut best_voltages: Vec<f64> = state.v.clone();
     let mut global_peak_xl_max: f64 = 0.0;
     let mut global_final_dt: f64 = 0.0;
+    // Totals over every attempt: the paper's cost measure is integration steps, and wall
+    // time alone cannot be compared across machines.
+    let mut global_steps: u64 = 0;
+    let mut global_integration_time: f64 = 0.0;
     let mut euler_stats = MethodStats::new(formula.num_clauses());
     let mut trap_stats = MethodStats::new(formula.num_clauses());
     let mut probe_complete = false;
@@ -605,6 +618,8 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
             global_peak_xl_max = attempt.peak_xl_max;
         }
         global_final_dt = attempt.final_dt;
+        global_steps += attempt.steps;
+        global_integration_time += attempt.integration_time;
 
         // Check if solved
         if let Some(assignment) = attempt.solution {
@@ -621,6 +636,8 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
             );
             eprintln!("c peak_xl_max: {:.6e}", global_peak_xl_max);
             eprintln!("c final_dt: {:.6e}", global_final_dt);
+            eprintln!("c steps: {}", global_steps);
+            eprintln!("c integration_time: {:.6e}", global_integration_time);
             return SolveResult::Sat(assignment);
         }
 
@@ -665,6 +682,8 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
                 }
                 eprintln!("c peak_xl_max: {:.6e}", global_peak_xl_max);
                 eprintln!("c final_dt: {:.6e}", global_final_dt);
+                eprintln!("c steps: {}", global_steps);
+                eprintln!("c integration_time: {:.6e}", global_integration_time);
                 return result;
             }
 
@@ -763,6 +782,8 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
                     }
                     eprintln!("c peak_xl_max: {:.6e}", global_peak_xl_max);
                     eprintln!("c final_dt: {:.6e}", global_final_dt);
+                    eprintln!("c steps: {}", global_steps);
+                    eprintln!("c integration_time: {:.6e}", global_integration_time);
                     return result;
                 }
 
@@ -931,6 +952,8 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
     // Emit diagnostics before exit
     eprintln!("c peak_xl_max: {:.6e}", global_peak_xl_max);
     eprintln!("c final_dt: {:.6e}", global_final_dt);
+    eprintln!("c steps: {}", global_steps);
+    eprintln!("c integration_time: {:.6e}", global_integration_time);
 
     // DMM exhausted its budget without finding SAT
     if config.cdcl_fallback {
@@ -1054,6 +1077,46 @@ mod tests {
             clauses.push(lits);
         }
         Formula::new(n as usize, clauses)
+    }
+
+    #[test]
+    fn test_attempt_reports_steps_and_integration_time() {
+        let f = harder_formula();
+        let params = Params::default();
+        let config = SolverConfig::default();
+        let mut state = DmmState::new(&f, 42, &params);
+        state.init_short_memory(&f);
+        let mut derivs = Derivatives::new(f.num_vars, f.num_clauses());
+        let mut scratch = ScratchBuffers::empty();
+        let mut engine = DerivEngine::Loop;
+        let mut tracer: Option<Tracer> = None;
+        let start = Instant::now();
+        let attempt = run_attempt(
+            &f,
+            &mut state,
+            &params,
+            &mut derivs,
+            &mut scratch,
+            Method::Euler,
+            &config,
+            10.0,
+            &start,
+            Some(50),
+            None,
+            &mut tracer,
+            false,
+            &mut engine,
+        );
+        // Stopped by the step limit or solved before it; either way the count is exact.
+        assert!(attempt.steps >= 1 && attempt.steps <= 50);
+        if attempt.solution.is_none() {
+            assert_eq!(attempt.steps, 50);
+        }
+        // Each step advances time by a dt inside the adaptive range.
+        let n = attempt.steps as f64;
+        assert!(attempt.integration_time >= n * params.dt_min * (1.0 - 1e-12));
+        assert!(attempt.integration_time <= n * params.dt_max * (1.0 + 1e-12));
+        assert!((attempt.integration_time - state.t).abs() < 1e-9);
     }
 
     #[test]
