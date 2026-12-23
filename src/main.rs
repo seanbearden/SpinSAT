@@ -7,6 +7,67 @@ use spinsat::preprocess;
 use spinsat::integrator::Method;
 use spinsat::solver::{solve, RestartMode, SolveResult, SolverConfig, Strategy};
 
+/// Allocator that turns a failed allocation into a clean `s UNKNOWN` exit.
+///
+/// Rust's default is to abort (SIGABRT) when memory runs out, which a
+/// benchmark harness records as a crash. Running out of memory on a huge
+/// instance is an ordinary "could not solve", so say that and exit normally.
+/// Memory that CaDiCaL allocates in C++ does not pass through here.
+struct ExitOnOom;
+
+static OOM_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cold]
+fn exit_on_oom(size: usize) -> ! {
+    use std::sync::atomic::Ordering;
+    if OOM_SEEN.swap(true, Ordering::SeqCst) {
+        process::abort();
+    }
+    // Write without allocating: raw file descriptors, fixed messages.
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::mem::ManuallyDrop;
+        use std::os::fd::FromRawFd;
+        let mut err = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
+        let _ = err.write_all(b"c Out of memory; giving up on this instance\n");
+        let mut out = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(1) });
+        let _ = out.write_all(b"s UNKNOWN\n");
+    }
+    let _ = size;
+    process::exit(0);
+}
+
+unsafe impl std::alloc::GlobalAlloc for ExitOnOom {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(layout) };
+        if p.is_null() {
+            exit_on_oom(layout.size());
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if p.is_null() {
+            exit_on_oom(layout.size());
+        }
+        p
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        let p = unsafe { std::alloc::System.realloc(ptr, layout, new_size) };
+        if p.is_null() {
+            exit_on_oom(new_size);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: ExitOnOom = ExitOnOom;
+
 fn main() {
     let args: Vec<String> = env::args().collect();
 
@@ -233,6 +294,9 @@ fn main() {
         }
     };
 
+    // The time limit covers the whole run: parsing, preprocessing and solving.
+    let run_start = std::time::Instant::now();
+
     // Parse DIMACS CNF
     let raw_formula = match parser::parse_dimacs(&cnf_path) {
         Ok(f) => f,
@@ -259,7 +323,18 @@ fn main() {
     let raw_clauses = raw_formula.into_raw_clauses();
 
     let (formula, preprocess_result) = if do_preprocess {
-        let result = preprocess::preprocess(original_num_vars, raw_clauses);
+        // Preprocessing may use at most a tenth of the time limit.
+        let preprocess_deadline = std::time::Duration::try_from_secs_f64(timeout * 0.1)
+            .ok()
+            .and_then(|d| run_start.checked_add(d));
+        let result = preprocess::preprocess_with_deadline(
+            original_num_vars,
+            raw_clauses,
+            preprocess_deadline,
+        );
+        if result.stats.stopped_at_deadline {
+            eprintln!("c Preprocessing stopped at its time budget ({:.1}s)", timeout * 0.1);
+        }
 
         eprintln!(
             "c Preprocessing: {} vars → {}, {} clauses → {} (eliminated {} vars, {} clauses)",
@@ -361,6 +436,7 @@ fn main() {
     };
 
     config.use_sparse_engine = use_sparse_engine;
+    config.time_already_used_secs = run_start.elapsed().as_secs_f64();
     config.enable_ser = enable_ser;
 
     if no_restart {
@@ -380,14 +456,17 @@ fn main() {
         // Derivatives: dv(N) + dx_s(M) + dx_l(M) + c_m(M) = N + 3M f64s
         // ScratchBuffers (non-Euler): tmp_state(N+3M) + 3×Derivatives(3×(N+3M)) = 4N+12M f64s
         // best_voltages: N f64s
-        // Formula: ~k×M × 16 bytes (Vec<(usize, f64)> per clause)
+        // Formula: each clause is its own Vec<(usize, f64)>: 16 bytes per literal
+        // plus a 24-byte Vec header. Sized by the literals present, not by the
+        // widest clause: one 888-literal clause among millions of short ones
+        // used to inflate this estimate from under 1 GB to 99 GB.
         let solver_floats = if is_euler_only {
             3 * n + 7 * m // DmmState + Derivs + best_voltages
         } else {
             7 * n + 19 * m // + ScratchBuffers
         };
         let solver_bytes = solver_floats * 8;
-        let formula_bytes = k * m * 16;
+        let formula_bytes = formula.total_literals() as u64 * 16 + m * 24;
         let estimated_bytes = solver_bytes + formula_bytes;
         let estimated_mb = estimated_bytes / (1024 * 1024);
 

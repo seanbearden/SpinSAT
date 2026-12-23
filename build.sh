@@ -25,4 +25,15 @@ if [ ! -x bin/spinsat-linux-x86_64 ]; then
     exit 1
 fi
 
+# Verify it is a Linux x86-64 program. A binary built on a Mac has the right
+# name and the executable bit but cannot run here; catch that at build time
+# instead of as a failure on every instance.
+magic=$(head -c 4 bin/spinsat-linux-x86_64 | od -An -tx1 | tr -d ' \n')
+machine=$(head -c 20 bin/spinsat-linux-x86_64 | tail -c 2 | od -An -tx1 | tr -d ' \n')
+if [ "$magic" != "7f454c46" ] || [ "$machine" != "3e00" ]; then
+    echo "ERROR: bin/spinsat-linux-x86_64 is not a Linux x86-64 binary (magic=$magic, machine=$machine)."
+    echo "Build it with: cargo build --release --target x86_64-unknown-linux-musl"
+    exit 1
+fi
+
 echo "SpinSAT ready."
