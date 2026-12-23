@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.7](https://github.com/seanbearden/SpinSAT/compare/v0.5.6...v0.5.7) - 2026-12-23
+
+### Added
+
+- report total integration steps and integration time
+
+### Fixed
+
+- honor the time limit, exit cleanly when memory runs out, size the memory estimate by literals
+
 ## [0.5.6](https://github.com/seanbearden/SpinSAT/compare/v0.5.5...v0.5.6) - 2026-12-20
 
 ### Fixed
