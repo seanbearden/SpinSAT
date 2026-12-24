@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.8](https://github.com/seanbearden/SpinSAT/compare/v0.5.7...v0.5.8) - 2026-12-24
+
+### Added
+
+- add --rigidity and --stagnation-patience switches, document large-N tests
+
+### Fixed
+
+- regenerate benchmarks/submission with the corrected generator
+- plant a real hidden solution in the benchmark generator
+- ship a real Linux binary in bin/ (v0.5.7 release build)
+
+### Other
+
+- Merge pull request #33 from seanbearden/claude/project-thread-1btwze
+- drop the disproved explanation of the learning rate
+- default learning rate 1e-2 below ratio 5 (was 1e-3)
+- attach the Linux binary to releases again
+
 ## [0.5.7](https://github.com/seanbearden/SpinSAT/compare/v0.5.6...v0.5.7) - 2026-12-23
 
 ### Added
