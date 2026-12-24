@@ -21,6 +21,10 @@ pub struct Params {
     /// Clauses with C_m < threshold AND x_s < threshold skip voltage derivative
     /// contributions (gradient + rigidity). Set to 0.0 to disable (default).
     pub activity_threshold: f64,
+    /// Rigidity term as printed in the paper's Eq. (6): R_{n,m} = ½(q − v) = q·C_m, so the
+    /// hold is (1 + ζ x_l)(1 − x_s)·q·C_m. When false (default, the historical code), the
+    /// term carries one more factor C_m, so its size is C_m² instead of C_m.
+    pub rigidity_linear: bool,
 }
 
 impl Default for Params {
@@ -38,6 +42,7 @@ impl Default for Params {
             alpha_down: 0.9,
             alpha_interval: 1e4,
             activity_threshold: 0.0,
+            rigidity_linear: false,
         }
     }
 }
@@ -418,7 +423,8 @@ pub fn compute_derivatives(
         // Rigidity term: only for the min literal
         let (var_idx, polarity) = clause[min_idx];
         let r_nm = 0.5 * (polarity - state.v[var_idx]);
-        derivs.dv[var_idx] += (1.0 + params.zeta * xl) * c_m * (1.0 - xs) * r_nm;
+        let c_factor = if params.rigidity_linear { 1.0 } else { c_m };
+        derivs.dv[var_idx] += (1.0 + params.zeta * xl) * c_factor * (1.0 - xs) * r_nm;
     }
 }
 
@@ -441,6 +447,29 @@ pub fn extract_assignment(v: &[f64]) -> Vec<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_rigidity_forms() {
+        // One clause (x1 v x2 v x3); x_s = 0 so only the rigidity term acts, on the
+        // literal with the smallest (1 - q v)/2, here x1.
+        let f = Formula::new(3, vec![vec![1, 2, 3]]);
+        let mut params = Params { zeta: 0.1, ..Params::default() };
+        let mut state = DmmState::new(&f, 1, &params);
+        state.v = vec![0.2, -0.5, -0.9];
+        state.x_s = vec![0.0];
+        state.x_l = vec![10.0];
+        let c_m = 0.5 * (1.0 - 0.2);
+        let r = 0.5 * (1.0 - 0.2);
+        let hold = 1.0 + 0.1 * 10.0;
+        let mut d = Derivatives::new(3, 1);
+        compute_derivatives(&f, &state, &params, &mut d);
+        assert!((d.dv[0] - hold * c_m * r).abs() < 1e-12, "squared form: {}", d.dv[0]);
+        params.rigidity_linear = true;
+        compute_derivatives(&f, &state, &params, &mut d);
+        assert!((d.dv[0] - hold * r).abs() < 1e-12, "paper form: {}", d.dv[0]);
+        assert_eq!(d.dv[1], 0.0);
+        assert_eq!(d.dv[2], 0.0);
+    }
+
     use super::*;
     use crate::formula::Formula;
 
