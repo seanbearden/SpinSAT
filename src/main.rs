@@ -96,6 +96,8 @@ fn main() {
     let mut cli_alpha_down: Option<f64> = None;
     let mut cli_alpha_interval: Option<f64> = None;
     let mut cli_activity_threshold: Option<f64> = None;
+    let mut rigidity_linear = false;
+    let mut cli_stagnation_patience: Option<u32> = None;
     #[cfg(feature = "trace")]
     let mut trace_mode: Option<String> = None;
     #[cfg(feature = "trace")]
@@ -156,6 +158,21 @@ fn main() {
             }
             "--no-restart" => {
                 no_restart = true;
+            }
+            "--rigidity" => {
+                i += 1;
+                rigidity_linear = match args.get(i).map(|s| s.as_str()) {
+                    Some("paper") | Some("linear") => true,
+                    Some("squared") => false,
+                    _ => {
+                        eprintln!("Invalid rigidity form. Use: paper, squared");
+                        process::exit(1);
+                    }
+                };
+            }
+            "--stagnation-patience" => {
+                i += 1;
+                cli_stagnation_patience = args.get(i).and_then(|s| s.parse().ok());
             }
             "--restart-mode" | "-r" => {
                 i += 1;
@@ -256,10 +273,12 @@ fn main() {
                     eprintln!("      --trace-output <p> Trace output file (default: trace.bin)");
                     eprintln!("      --trace-memory     Also trace x_s and x_l memory variables");
                 }
+                eprintln!("      --rigidity <form>  Rigidity term: squared (default, C_m^2) or paper (Eq. 6, C_m)");
+                eprintln!("      --stagnation-patience <n>  Restart after n checks (5000 steps each) with no new best (default: 20)");
                 eprintln!("  -r, --restart-mode <m>  Restart mode: cold, warm, warm-random, anti-phase, cycling, cycling2 (default: cycling)");
                 eprintln!("      --restart-noise <v> Noise scale for warm/anti-phase restarts (default: 0.05)");
                 eprintln!("      --xl-decay <v>      x_l decay factor for warm restarts (default: 0.5)");
-                eprintln!("      --no-restart       Disable restarts (single continuous integration run)");
+                eprintln!("      --no-restart       Disable restarts (single continuous integration run; overrides --stagnation-patience)");
                 eprintln!("      --beta <val>       Short-term memory growth rate (default: 20)");
                 eprintln!("      --gamma <val>      Short-term memory threshold (default: 0.25)");
                 eprintln!("      --delta <val>      Long-term memory threshold (default: 0.05)");
@@ -384,6 +403,7 @@ fn main() {
     if let Some(v) = cli_alpha_down { params.alpha_down = v; }
     if let Some(v) = cli_alpha_interval { params.alpha_interval = v; }
     if let Some(v) = cli_activity_threshold { params.activity_threshold = v; }
+    params.rigidity_linear = rigidity_linear;
     if auto_zeta {
         params = params.with_auto_zeta(ratio);
     }
@@ -439,9 +459,17 @@ fn main() {
     config.time_already_used_secs = run_start.elapsed().as_secs_f64();
     config.enable_ser = enable_ser;
 
+    if let Some(p) = cli_stagnation_patience {
+        config.stagnation_patience = p.max(1);
+    }
     if no_restart {
         config.max_restarts = u32::MAX;
         config.stagnation_patience = u32::MAX; // Never stagnate — run continuously
+    }
+    if config.stagnation_patience == u32::MAX {
+        eprintln!("c Restarts: off (one continuous run)");
+    } else {
+        eprintln!("c Restarts: after {} stagnant checks of {} steps", config.stagnation_patience, config.stagnation_check_interval);
     }
 
     // Memory guard: estimate allocation before committing to solve.

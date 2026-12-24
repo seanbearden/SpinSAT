@@ -217,7 +217,7 @@ impl SparseDerivEngine {
                         let var_idx = self.groups[gi].mi[pos][ci];
                         let polarity = self.groups[gi].mn[pos][ci] * 2.0;
                         let r_nm = 0.5 * (polarity - state.v[var_idx]);
-                        let cm = derivs.c_m[orig];
+                        let cm = if params.rigidity_linear { 1.0 } else { derivs.c_m[orig] };
                         let xl = state.x_l[orig];
                         let xs = state.x_s[orig];
                         derivs.dv[var_idx] +=
@@ -321,18 +321,22 @@ mod tests {
 
     /// Compare sparse engine output against the loop-based champion.
     fn assert_derivatives_match(formula: &Formula, seed: u64) {
-        let params = Params::default();
-        let mut state = DmmState::new(formula, seed, &params);
+        assert_derivatives_match_with(formula, seed, &Params::default());
+    }
+
+    fn assert_derivatives_match_with(formula: &Formula, seed: u64, params: &Params) {
+        let params = params;
+        let mut state = DmmState::new(formula, seed, params);
         state.init_short_memory(formula);
 
         // Champion: loop-based
         let mut derivs_loop = Derivatives::new(formula.num_vars, formula.num_clauses());
-        compute_derivatives(formula, &state, &params, &mut derivs_loop);
+        compute_derivatives(formula, &state, params, &mut derivs_loop);
 
         // Challenger: sparse
         let mut engine = SparseDerivEngine::from_formula(formula);
         let mut derivs_sparse = Derivatives::new(formula.num_vars, formula.num_clauses());
-        engine.compute(formula, &state, &params, &mut derivs_sparse);
+        engine.compute(formula, &state, params, &mut derivs_sparse);
 
         let eps = 1e-10;
 
@@ -379,6 +383,14 @@ mod tests {
                 derivs_sparse.dv[n]
             );
         }
+    }
+
+    #[test]
+    fn test_sparse_matches_loop_paper_rigidity() {
+        let f = Formula::new(4, vec![vec![1, -2, 3], vec![-1, 2, -4], vec![2, 3, 4], vec![-3, -4]]);
+        let params = Params { rigidity_linear: true, ..Params::default() };
+        assert_derivatives_match_with(&f, 42, &params);
+        assert_derivatives_match_with(&f, 7, &params);
     }
 
     #[test]
