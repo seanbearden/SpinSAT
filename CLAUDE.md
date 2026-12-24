@@ -36,7 +36,7 @@ Where:
 | γ | 1/4 | Short-term memory threshold (must satisfy δ < γ < 1/2) |
 | δ | 1/20 | Long-term memory threshold |
 | ε | 10⁻³ | Trapping rate (small, strictly positive) |
-| ζ | 10⁻¹ to 10⁻³ | Learning rate (lower for harder instances near α_r ≈ 4.27) |
+| ζ | 10⁻¹ to 10⁻² | Learning rate (10⁻² below ratio 5; the paper uses 10⁻³ near α_r ≈ 4.27, see `with_auto_zeta`) |
 | Δt | [2⁻⁷, 10³] | Adaptive time step range |
 
 ### Competition Heuristic
