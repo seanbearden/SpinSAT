@@ -34,3 +34,20 @@ mattered: 1/16 against 1/16 in the screen, and 0/16 combined with β = 5. The co
 Rescaling (α, β) = (5, 20) to (20, 40), which keeps a = α/β², solved 15/24 against 14/24 at N = 1000. The median step
 ratio was 0.65 over the 11 formulas both solved, with a spread of 0.24 to 2.15. That is outside the [0.7, 1.4] band
 predicted for exact equivalence.
+
+## A restart wait that grows with N (second test, same day)
+
+This test was planned after the one above. Its arms: `on20` (the default, 100,000 steps), `off`, and `scaled`
+(`--stagnation-patience ceil(0.08·N)`, which restarts after 400·N stagnant steps). It used 24 fresh formulas per size,
+with longer limits so that `scaled` could restart.
+
+| N | Limit | on20 | off | scaled | scaled vs on20 (split pairs) |
+|---|---|---|---|---|---|
+| 1000 | 300 s | 19/24 | 21/24 | 19/24 | 1 / 1, p = 1 |
+| 1500 | 600 s | 6/24 | 8/24 | 10/24 | 4 / 0, p = 0.125 |
+
+The pre-set bar was for `scaled` to beat `on20` by the sign test (Holm) at one size or more. It did not, so the
+default stays. Two of the three predictions held: `scaled` ≈ `off` at N = 1000, and `scaled` ≥ `off` at N = 1500. The
+prediction that both would beat `on20` at N = 1000 failed: with 300 s instead of 200 s, the default caught up (19
+against 9/24 at 200 s). At N = 1500, `scaled` never lost a pair to either other setting. Three of its ten solves came
+after one restart. A larger test at N ≥ 1500 is the way to settle it.
