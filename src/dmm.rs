@@ -51,10 +51,9 @@ impl Params {
     /// v0.5.7. Measured on planted 3-SAT at ratio 4.3 (p0=0.08) within fixed
     /// wall-clock limits, 10⁻² solves far more: 40/40 against 17/40 at N=300
     /// and 37/40 against 4/40 at N=400 (30 s), and 8/8 against 0/8 on the
-    /// N=500 and N=750 files in benchmarks/submission (100 s). A solution
-    /// arrives when ζ·x_l reaches about β/2, and x_l grows linearly in time,
-    /// so the time to a solution scales as 1/ζ. ζ=10⁻¹ solved 5/8 of the same
-    /// files, so the value is not raised further.
+    /// N=500 and N=750 files in benchmarks/submission (100 s). ζ=10⁻¹ solved
+    /// 5/8 of the same files, so the value is not raised further. These are
+    /// measurements, not a law: how the best ζ moves with N is still open.
     pub fn with_auto_zeta(mut self, ratio: f64) -> Self {
         self.zeta = if ratio >= 6.0 {
             1e-1
