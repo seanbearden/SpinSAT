@@ -48,6 +48,6 @@ with longer limits so that `scaled` could restart.
 
 The pre-set bar was for `scaled` to beat `on20` by the sign test (Holm) at one size or more. It did not, so the
 default stays. Two of the three predictions held: `scaled` ≈ `off` at N = 1000, and `scaled` ≥ `off` at N = 1500. The
-prediction that both would beat `on20` at N = 1000 failed: with 300 s instead of 200 s, the default caught up (19
-against 9/24 at 200 s). At N = 1500, `scaled` never lost a pair to either other setting. Three of its ten solves came
+prediction that both would beat `on20` at N = 1000 failed: with 300 s, the default solved 19/24, though it had
+solved only 9/24 at 200 s on the stage-2 formulas (a different set). At N = 1500, `scaled` never lost a pair to either other setting. Two of its ten solves came
 after one restart. A larger test at N ≥ 1500 is the way to settle it.
