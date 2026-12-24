@@ -44,8 +44,17 @@ impl Default for Params {
 
 impl Params {
     /// Auto-select zeta based on clause-to-variable ratio.
-    /// From the paper: ζ=10⁻¹ for high ratio (≥6), ζ=10⁻² for ratio≈5, ζ=10⁻³ near α_r≈4.27.
-    /// Uses log-linear interpolation for smooth transition.
+    /// ζ=10⁻¹ for high ratio (≥6), log-linear down to ζ=10⁻² at ratio 5, and
+    /// ζ=10⁻² below that.
+    ///
+    /// The paper uses ζ=10⁻³ near α_r≈4.27, and this function did too until
+    /// v0.5.7. Measured on planted 3-SAT at ratio 4.3 (p0=0.08) within fixed
+    /// wall-clock limits, 10⁻² solves far more: 40/40 against 17/40 at N=300
+    /// and 37/40 against 4/40 at N=400 (30 s), and 8/8 against 0/8 on the
+    /// N=500 and N=750 files in benchmarks/submission (100 s). A solution
+    /// arrives when ζ·x_l reaches about β/2, and x_l grows linearly in time,
+    /// so the time to a solution scales as 1/ζ. ζ=10⁻¹ solved 5/8 of the same
+    /// files, so the value is not raised further.
     pub fn with_auto_zeta(mut self, ratio: f64) -> Self {
         self.zeta = if ratio >= 6.0 {
             1e-1
@@ -53,12 +62,8 @@ impl Params {
             // Interpolate between 1e-2 (ratio=5) and 1e-1 (ratio=6)
             let t = ratio - 5.0; // 0..1
             10f64.powf(-2.0 + t)
-        } else if ratio >= 4.5 {
-            // Interpolate between 1e-3 (ratio=4.5) and 1e-2 (ratio=5)
-            let t = (ratio - 4.5) * 2.0; // 0..1
-            10f64.powf(-3.0 + t)
         } else {
-            1e-3
+            1e-2
         };
         self
     }
@@ -529,8 +534,10 @@ mod tests {
         let p2 = Params::default().with_auto_zeta(5.0);
         assert!((p2.zeta - 1e-2).abs() < 1e-6);
 
-        let p3 = Params::default().with_auto_zeta(4.0);
-        assert_eq!(p3.zeta, 1e-3);
+        // Below ratio 5 the value stays at 1e-2 (it was 1e-3 until v0.5.7).
+        for ratio in [3.0, 4.0, 4.3, 4.6, 4.99] {
+            assert_eq!(Params::default().with_auto_zeta(ratio).zeta, 1e-2);
+        }
 
         // Interpolation range
         let p4 = Params::default().with_auto_zeta(5.5);
