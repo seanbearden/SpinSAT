@@ -274,7 +274,7 @@ fn main() {
                     eprintln!("      --trace-memory     Also trace x_s and x_l memory variables");
                 }
                 eprintln!("      --rigidity <form>  Rigidity term: squared (default, C_m^2) or paper (Eq. 6, C_m)");
-                eprintln!("      --stagnation-patience <n>  Restart after n checks (5000 steps each) with no new best (default: 20)");
+                eprintln!("      --stagnation-patience <n>  Restart after n checks (5000 steps each) with no new best (default: ceil(0.08 x vars), at least 20)");
                 eprintln!("  -r, --restart-mode <m>  Restart mode: cold, warm, warm-random, anti-phase, cycling, cycling2 (default: cycling)");
                 eprintln!("      --restart-noise <v> Noise scale for warm/anti-phase restarts (default: 0.05)");
                 eprintln!("      --xl-decay <v>      x_l decay factor for warm restarts (default: 0.5)");
@@ -459,9 +459,10 @@ fn main() {
     config.time_already_used_secs = run_start.elapsed().as_secs_f64();
     config.enable_ser = enable_ser;
 
-    if let Some(p) = cli_stagnation_patience {
-        config.stagnation_patience = p.max(1);
-    }
+    config.stagnation_patience = match cli_stagnation_patience {
+        Some(p) => p.max(1),
+        None => spinsat::solver::default_stagnation_patience(formula.num_vars),
+    };
     if no_restart {
         config.max_restarts = u32::MAX;
         config.stagnation_patience = u32::MAX; // Never stagnate — run continuously
