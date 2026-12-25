@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.9](https://github.com/seanbearden/SpinSAT/compare/v0.5.8...v0.5.9) - 2026-12-25
+
+### Added
+
+- scale default restart patience with the number of variables
+
+### Other
+
+- correct counts in the restart-patience note
+- record the restart-patience test at N = 1000 and 1500
+
 ## [0.5.8](https://github.com/seanbearden/SpinSAT/compare/v0.5.7...v0.5.8) - 2026-12-24
 
 ### Added
