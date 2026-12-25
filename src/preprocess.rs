@@ -1695,10 +1695,10 @@ mod tests {
         match name {
             "unit_propagate" => { state.unit_propagate(); }
             "pure_literal_eliminate" => { state.pure_literal_eliminate(); }
-            "subsumption_eliminate" => state.subsumption_eliminate(),
-            "self_subsuming_resolve" => state.self_subsuming_resolve(),
-            "bounded_variable_eliminate" => state.bounded_variable_eliminate(),
-            "failed_literal_probe" => state.failed_literal_probe(),
+            "subsumption_eliminate" => state.subsumption_eliminate(50_000),
+            "self_subsuming_resolve" => state.self_subsuming_resolve(50_000),
+            "bounded_variable_eliminate" => state.bounded_variable_eliminate(1000),
+            "failed_literal_probe" => state.failed_literal_probe(50_000),
             _ => unreachable!("unknown pipeline {name}"),
         }
         state.finalize()
