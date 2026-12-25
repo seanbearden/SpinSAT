@@ -72,7 +72,7 @@ Six integration methods available via `-m <name>`:
 | Strang splitting | `-m strang` | 5 (split) | Half-memory → RK4-voltage → half-memory |
 | Adaptive | `-m auto` | varies | Per-method tracking, biases toward winner |
 
-**Analytical x_s update**: All methods use the exact solution `x_s_new = (x_s + ε)·exp(β(C_m - γ)·dt) - ε` instead of numerical integration, removing β=20 stiffness from the step size constraint.
+**x_s update**: Euler (the default) uses the plain linear step, as in the paper. On the 189 fla-barthel and fla-komb puzzles it is about 4x and 2x faster than the exact solution, which v0.5.4 to v0.5.10 used. The other methods use the exact solution `x_s_new = (x_s + ε)·exp(β(C_m - γ)·dt) - ε` instead of numerical integration, removing β=20 stiffness from the step size constraint.
 
 **Activity-based clause skipping** (`--activity-threshold <val>`): Skips voltage derivative contributions from well-satisfied clauses (C_m < threshold AND x_s < threshold). Best with Strang on barthel instances (threshold=0.01 → 2.2x speedup). Hurts on qhid — family-dependent.
 
