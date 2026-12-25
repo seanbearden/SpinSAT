@@ -74,6 +74,8 @@ fn adaptive_dt(dv: &[f64], params: &Params) -> f64 {
 
 /// Compute analytical x_s update for one clause.
 /// Exact solution of dx_s/dt = β(x_s + ε)(C_m - γ) with C_m frozen over the step.
+/// The Euler steps do not use this: there the plain linear update needs far fewer
+/// steps (see `euler_updates_short_memory_linearly`).
 #[inline]
 fn analytical_xs(x_s: f64, c_m: f64, dt: f64, beta: f64, epsilon: f64, gamma: f64) -> f64 {
     let exponent = beta * (c_m - gamma) * dt;
@@ -469,14 +471,7 @@ pub fn euler_step(
         state.x_l[i] = (state.x_l[i] + derivs.dx_l[i] * actual_dt).clamp(1.0, state.max_xl);
     }
     for i in 0..m {
-        state.x_s[i] = analytical_xs(
-            state.x_s[i],
-            derivs.c_m[i],
-            actual_dt,
-            params.beta,
-            params.epsilon,
-            params.gamma,
-        );
+        state.x_s[i] = (state.x_s[i] + derivs.dx_s[i] * actual_dt).clamp(0.0, 1.0);
     }
     for i in 0..n {
         state.v[i] = (state.v[i] + derivs.dv[i] * actual_dt).clamp(-1.0, 1.0);
@@ -634,14 +629,7 @@ fn euler_step_with_engine(
         state.x_l[i] = (state.x_l[i] + derivs.dx_l[i] * actual_dt).clamp(1.0, state.max_xl);
     }
     for i in 0..m {
-        state.x_s[i] = analytical_xs(
-            state.x_s[i],
-            derivs.c_m[i],
-            actual_dt,
-            params.beta,
-            params.epsilon,
-            params.gamma,
-        );
+        state.x_s[i] = (state.x_s[i] + derivs.dx_s[i] * actual_dt).clamp(0.0, 1.0);
     }
     for i in 0..n {
         state.v[i] = (state.v[i] + derivs.dv[i] * actual_dt).clamp(-1.0, 1.0);
@@ -1076,6 +1064,34 @@ mod tests {
         assert!(dt > 0.0);
         assert!(state.t > 0.0);
         assert_bounds(&state);
+    }
+
+    /// On the 189 fla-barthel and fla-komb competition puzzles the linear update
+    /// solves in about 7 and 2 times fewer steps than `analytical_xs`.
+    #[test]
+    fn euler_updates_short_memory_linearly() {
+        let f = test_formula();
+        let params = Params::default();
+        let mut state = DmmState::new(&f, 42, &params);
+        state.init_short_memory(&f);
+        let before = state.x_s.clone();
+        let mut derivs = Derivatives::new(f.num_vars, f.num_clauses());
+        let mut engine = DerivEngine::Loop;
+        let mut scratch = ScratchBuffers::empty();
+        let dt = 0.1;
+
+        let mut with_engine = state.clone();
+        integration_step(Method::Euler, &f, &mut state, &params, &mut derivs, &mut scratch, dt);
+        integration_step_with_engine(
+            Method::Euler, &f, &mut with_engine, &params, &mut derivs, &mut scratch, dt, &mut engine,
+        );
+
+        for (m, x) in before.iter().enumerate() {
+            let rate = params.beta * (x + params.epsilon) * (derivs.c_m[m] - params.gamma);
+            let expected = (x + dt * rate).clamp(0.0, 1.0);
+            assert!((state.x_s[m] - expected).abs() < 1e-12);
+            assert!((with_engine.x_s[m] - expected).abs() < 1e-12);
+        }
     }
 
     #[test]

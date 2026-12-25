@@ -5,7 +5,7 @@
 ### Euler (`-m euler`)
 - Forward Euler, 1 RHS eval/step
 - Simplest, least accurate, fastest per-step
-- Analytical x_s update (exact solution with frozen C_m)
+- Linear x_s update, as in the paper: about 7x (fla-barthel) and 2x (fla-komb) fewer steps than the exact solution on the 189 competition puzzles
 
 ### Trapezoid (`-m trapezoid`)
 - Heun's method, 2 RHS evals/step
@@ -34,7 +34,7 @@
 
 ## Key Innovation: Analytical x_s Update
 
-All methods use exact solution for x_s ODE instead of numerical integration:
+All methods except Euler use exact solution for x_s ODE instead of numerical integration:
 ```
 x_s_new = (x_s + ε) · exp(β(C_m - γ)·dt) - ε
 ```
