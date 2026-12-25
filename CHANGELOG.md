@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.13](https://github.com/seanbearden/SpinSAT/compare/v0.5.12...v0.5.13) - 2026-12-25
+
+### Fixed
+
+- stop preprocessing passes on expiry and test every interruption boundary
+- enforce the BVE pair cap after earlier eliminations change counts
+- reject tautological pivots in BVE and self-subsumption
+- keep UNKNOWN for a derived empty clause and warn on a wrong clause count
+- keep integration invariants in edge cases and test every method
+- require a standalone SATLIB end marker
+- drop tautologies in preprocessing and report no model past an empty clause
+- validate DIMACS input and preserve empty clauses
+- bin/ carries the v0.5.12 release build
+
+### Other
+
+- pass the size limits the pipeline uses to the tautology tests
+- Merge commit 'refs/pull/59/head' of https://github.com/seanbearden/SpinSAT into claude/project-thread-fnzxmc
+- dense and sparse derivatives must agree after CDCL feedback
+- plan integrator invariant tests
+- add v0.5.12 benchmark results to the dashboard
+
 ## [0.5.12](https://github.com/seanbearden/SpinSAT/compare/v0.5.11...v0.5.12) - 2026-12-25
 
 ### Other
