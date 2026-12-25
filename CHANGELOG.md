@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.12](https://github.com/seanbearden/SpinSAT/compare/v0.5.11...v0.5.12) - 2026-12-25
+
+### Other
+
+- update short-term memory linearly in Euler steps
+
 ## [0.5.11](https://github.com/seanbearden/SpinSAT/compare/v0.5.10...v0.5.11) - 2026-12-25
 
 ### Added
