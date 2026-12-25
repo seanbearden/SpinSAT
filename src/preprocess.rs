@@ -101,9 +101,7 @@ pub struct PreprocessStats {
 /// Run the full preprocessing pipeline on raw DIMACS clauses.
 /// `num_vars` is from the DIMACS header; `clauses` are signed literal vectors.
 ///
-/// Preprocessing cost scales with clause count. For very large instances
-/// (>100K clauses), only cheap O(n) passes run; expensive O(n²) passes
-/// are gated by per-technique thresholds.
+/// Instances with more than 100K clauses bypass preprocessing entirely.
 pub fn preprocess(num_vars: usize, clauses: Vec<Vec<i32>>) -> PreprocessResult {
     preprocess_with_deadline(num_vars, clauses, None)
 }
@@ -122,7 +120,16 @@ pub fn preprocess_with_deadline(
     /// per assignment, so instances above this take seconds just in Phase 1.
     const MAX_CLAUSES_FOR_PREPROCESS: usize = 100_000;
 
-    if clauses.len() > MAX_CLAUSES_FOR_PREPROCESS {
+    preprocess_limited(num_vars, clauses, deadline, MAX_CLAUSES_FOR_PREPROCESS)
+}
+
+fn preprocess_limited(
+    num_vars: usize,
+    clauses: Vec<Vec<i32>>,
+    deadline: Option<Instant>,
+    max_clauses: usize,
+) -> PreprocessResult {
+    if clauses.len() > max_clauses {
         // Formula too large for linear-scan preprocessing. Return as-is.
         let var_map: Vec<usize> = (1..=num_vars).collect();
         return PreprocessResult {
@@ -137,54 +144,31 @@ pub fn preprocess_with_deadline(
 
     let mut state = PreprocessState::new(num_vars, clauses);
     state.deadline = deadline;
-
-    // Phase 1: Core reductions (iterate until fixpoint)
-    loop {
-        let changed1 = state.unit_propagate();
-        let changed2 = state.pure_literal_eliminate();
-        if !changed1 && !changed2 {
-            break;
-        }
-    }
-
-    // Phase 2: Clause simplification
-    state.subsumption_eliminate();
-    state.self_subsuming_resolve();
-
-    // Re-run Phase 1 since Phase 2 may create new unit/pure literals
-    loop {
-        let changed1 = state.unit_propagate();
-        let changed2 = state.pure_literal_eliminate();
-        if !changed1 && !changed2 {
-            break;
-        }
-    }
-
-    // Phase 3: Variable elimination
-    state.bounded_variable_eliminate();
-
-    // Final fixpoint of core reductions
-    loop {
-        let changed1 = state.unit_propagate();
-        let changed2 = state.pure_literal_eliminate();
-        if !changed1 && !changed2 {
-            break;
-        }
-    }
-
-    // Phase 4: Failed literal probing (expensive, run once)
-    state.failed_literal_probe();
-
-    // Final cleanup
-    loop {
-        let changed1 = state.unit_propagate();
-        let changed2 = state.pure_literal_eliminate();
-        if !changed1 && !changed2 {
-            break;
-        }
-    }
-
+    run_passes(&mut state);
     state.finalize()
+}
+
+fn run_passes(state: &mut PreprocessState) {
+    if !state.core_reductions() {
+        return;
+    }
+
+    state.subsumption_eliminate(50_000);
+    if state.stats.stopped_at_deadline {
+        return;
+    }
+    state.self_subsuming_resolve(50_000);
+    if !state.core_reductions() {
+        return;
+    }
+
+    state.bounded_variable_eliminate(1000);
+    if !state.core_reductions() {
+        return;
+    }
+
+    state.failed_literal_probe(50_000);
+    state.core_reductions();
 }
 
 /// Internal mutable state for preprocessing.
@@ -199,6 +183,10 @@ struct PreprocessState {
     stats: PreprocessStats,
     /// Stop starting new work after this instant.
     deadline: Option<Instant>,
+    #[cfg(test)]
+    operations: usize,
+    #[cfg(test)]
+    expire_after: usize,
 }
 
 impl PreprocessState {
@@ -226,11 +214,23 @@ impl PreprocessState {
             bve_stack: Vec::new(),
             stats,
             deadline: None,
+            #[cfg(test)]
+            operations: 0,
+            #[cfg(test)]
+            expire_after: usize::MAX,
         }
     }
 
     /// True once the deadline has passed. Records that work was skipped.
     fn expired(&mut self) -> bool {
+        #[cfg(test)]
+        {
+            self.operations += 1;
+            if self.operations > self.expire_after {
+                self.stats.stopped_at_deadline = true;
+                return true;
+            }
+        }
         match self.deadline {
             Some(d) if Instant::now() >= d => {
                 self.stats.stopped_at_deadline = true;
@@ -238,6 +238,21 @@ impl PreprocessState {
             }
             _ => false,
         }
+    }
+
+    /// Return true at a fixpoint, false if interrupted during or before this phase.
+    fn core_reductions(&mut self) -> bool {
+        while !self.stats.stopped_at_deadline {
+            let units = self.unit_propagate();
+            if self.stats.stopped_at_deadline {
+                return false;
+            }
+            let pure = self.pure_literal_eliminate();
+            if !units && !pure {
+                return !self.stats.stopped_at_deadline;
+            }
+        }
+        false
     }
 
     /// Assign a variable and propagate: remove satisfied clauses, shorten others.
@@ -353,9 +368,7 @@ impl PreprocessState {
 
     /// Subsumption elimination: if clause A is a subset of clause B, remove B.
     /// Skipped when active clause count exceeds threshold (O(n²) worst case).
-    fn subsumption_eliminate(&mut self) {
-        const SUBSUMP_MAX_CLAUSES: usize = 50_000;
-
+    fn subsumption_eliminate(&mut self, max_clauses: usize) {
         let n = self.clauses.len();
 
         // Collect active clauses sorted by length (shorter first = more likely to subsume)
@@ -363,7 +376,7 @@ impl PreprocessState {
             .filter(|&i| self.clauses[i].is_some())
             .collect();
 
-        if indices.len() > SUBSUMP_MAX_CLAUSES {
+        if indices.len() > max_clauses {
             return; // Skip — too many clauses for O(n²) pairwise check
         }
 
@@ -407,12 +420,10 @@ impl PreprocessState {
     /// Self-subsuming resolution: if resolving clause A with clause B produces
     /// a clause that subsumes B, strengthen B by removing the resolved literal.
     /// Skipped when active clause count exceeds threshold (O(n²) per iteration).
-    fn self_subsuming_resolve(&mut self) {
-        const SELF_SUB_MAX_CLAUSES: usize = 50_000;
-
+    fn self_subsuming_resolve(&mut self, max_clauses: usize) {
         let n = self.clauses.len();
         let active = self.clauses.iter().filter(|c| c.is_some()).count();
-        if active > SELF_SUB_MAX_CLAUSES {
+        if active > max_clauses {
             return;
         }
 
@@ -477,7 +488,8 @@ impl PreprocessState {
             }
         }
 
-        if mismatches == 1 {
+        // A tautological parent cannot justify deleting the opposite literal.
+        if mismatches == 1 && !clause_a.contains(&-resolved_lit) {
             Some(resolved_lit)
         } else {
             None
@@ -487,13 +499,10 @@ impl PreprocessState {
     /// Bounded Variable Elimination (BVE): resolve out variables where the
     /// number of resolvents doesn't exceed the number of removed clauses.
     ///
-    /// Skips variables where `pos_count * neg_count > BVE_RESOLVENT_CAP` to
+    /// Skips variables where `pos_count * neg_count > resolvent_cap` to
     /// avoid O(n²) blowup on high-occurrence variables (e.g., in structured
     /// instances with 500K+ clauses).
-    fn bounded_variable_eliminate(&mut self) {
-        // Cap: skip BVE candidates where resolution would generate too many pairs
-        const BVE_RESOLVENT_CAP: usize = 1000;
-
+    fn bounded_variable_eliminate(&mut self, resolvent_cap: usize) {
         // Build occurrence counts in one pass instead of per-variable scans
         let mut pos_count: Vec<usize> = vec![0; self.num_vars + 1];
         let mut neg_count: Vec<usize> = vec![0; self.num_vars + 1];
@@ -514,7 +523,7 @@ impl PreprocessState {
             .filter(|&v| !self.assigned.contains_key(&v))
             .filter(|&v| {
                 let product = pos_count[v].saturating_mul(neg_count[v]);
-                product > 0 && product <= BVE_RESOLVENT_CAP
+                product > 0 && product <= resolvent_cap
             })
             .collect();
 
@@ -551,6 +560,15 @@ impl PreprocessState {
 
             if pos_clauses.is_empty() || neg_clauses.is_empty() {
                 // Pure literal — should have been caught already, but handle anyway
+                continue;
+            }
+            // Earlier eliminations can increase a later candidate's occurrence counts.
+            if pos_clauses.len().saturating_mul(neg_clauses.len()) > resolvent_cap {
+                continue;
+            }
+
+            // A clause containing both polarities would resolve with itself.
+            if pos_clauses.iter().any(|&i| self.clauses[i].as_ref().unwrap().contains(&neg_lit)) {
                 continue;
             }
 
@@ -608,6 +626,12 @@ impl PreprocessState {
                 for &idx in pos_clauses.iter().chain(neg_clauses.iter()) {
                     self.clauses[idx] = None;
                     self.stats.clauses_eliminated += 1;
+                    // Advance the test clock inside the atomic commit, without polling it.
+                    #[cfg(test)]
+                    {
+                        self.operations += 1;
+                        assert_eq!(self.bve_stack.last().unwrap().var, var);
+                    }
                 }
 
                 // Add resolvents
@@ -640,11 +664,9 @@ impl PreprocessState {
     ///
     /// Skipped when clause count exceeds threshold — each probe runs unit
     /// propagation on a copy, so cost is O(vars × clauses).
-    fn failed_literal_probe(&mut self) {
-        const PROBE_MAX_CLAUSES: usize = 50_000;
-
+    fn failed_literal_probe(&mut self, max_clauses: usize) {
         let active_clauses = self.clauses.iter().filter(|c| c.is_some()).count();
-        if active_clauses > PROBE_MAX_CLAUSES {
+        if active_clauses > max_clauses {
             return;
         }
 
@@ -816,6 +838,209 @@ mod tests {
                 (lit > 0 && val) || (lit < 0 && !val)
             })
         })
+    }
+
+    fn check_reduction(n: usize, original: &[Vec<i32>], result: &PreprocessResult) {
+        fn assignments(n: usize) -> impl Iterator<Item = Vec<bool>> {
+            (0..1usize << n).map(move |bits| (0..n).map(|i| bits & (1 << i) != 0).collect())
+        }
+
+        assert_eq!(result.num_vars, result.var_map.len());
+        assert_eq!(result.stats.bve_eliminations, result.bve_stack.len());
+        let mut seen = HashSet::new();
+        for &v in result.var_map.iter()
+            .chain(result.fixed_vars.iter().map(|(v, _)| v))
+            .chain(result.bve_stack.iter().map(|e| &e.var))
+        {
+            assert!((1..=n).contains(&v) && seen.insert(v), "invalid variable {v}");
+        }
+        for elim in &result.bve_stack {
+            for pivot in [elim.var as i32, -(elim.var as i32)] {
+                assert!(elim.original_clauses.iter().any(|c| c.contains(&pivot)));
+            }
+        }
+
+        let mut reduced_sat = false;
+        for model in assignments(result.num_vars) {
+            if verify_assignment(&result.clauses, &model) {
+                reduced_sat = true;
+                let full = result.reconstruct_assignment(&model, n);
+                assert!(verify_assignment(original, &full), "{original:?}: {model:?} -> {full:?}");
+            }
+        }
+        assert_eq!(reduced_sat, assignments(n).any(|m| verify_assignment(original, &m)),
+            "{original:?} -> {:?}", result.clauses);
+    }
+
+    #[test]
+    fn expired_pipeline_starts_no_more_passes() {
+        let clauses = vec![vec![1]];
+        let mut state = PreprocessState::new(1, clauses.clone());
+        state.expire_after = 0;
+        run_passes(&mut state);
+        assert_eq!(state.operations, 1);
+        check_reduction(1, &clauses, &state.finalize());
+    }
+
+    fn sweep_deadlines(
+        n: usize,
+        clauses: Vec<Vec<i32>>,
+        pass: impl Fn(&mut PreprocessState),
+    ) -> Vec<PreprocessResult> {
+        let mut baseline = PreprocessState::new(n, clauses.clone());
+        pass(&mut baseline);
+        let end = baseline.operations;
+        assert!(end > 0);
+        (0..=end)
+            .map(|k| {
+                let mut state = PreprocessState::new(n, clauses.clone());
+                state.expire_after = k;
+                pass(&mut state);
+                assert_eq!(state.stats.stopped_at_deadline, k < end, "k={k}/{end}");
+                let mut active: Vec<_> = state.clauses.iter().flatten().flatten()
+                    .map(|lit| lit.unsigned_abs() as usize)
+                    .collect();
+                active.sort_unstable();
+                active.dedup();
+                let assigned = state.assigned.len();
+                let result = state.finalize();
+                assert_eq!(result.var_map, active, "k={k}/{end}");
+                assert_eq!(result.fixed_vars.len() + result.bve_stack.len(), assigned);
+                check_reduction(n, &clauses, &result);
+                result
+            })
+            .collect()
+    }
+
+    #[test]
+    fn deadline_at_every_pipeline_checkpoint() {
+        let chain = sweep_deadlines(3, vec![vec![1], vec![-1, 2], vec![-2, 3]], run_passes);
+        assert_eq!(chain[1].stats.unit_props, 1);
+        sweep_deadlines(2, vec![vec![1], vec![-1], vec![2]], run_passes);
+
+        let pure = sweep_deadlines(4, vec![vec![1, 2], vec![-3, -4]], run_passes);
+        assert_eq!(pure[2].stats.pure_literals, 1);
+        assert_eq!(pure[4].stats.pure_literals, 3);
+
+        let cycle = vec![vec![2], vec![1, 3], vec![-1, 4], vec![-3, 5], vec![-4, -5]];
+        let results = sweep_deadlines(5, cycle, run_passes);
+        let partial = results.iter().find(|r| r.bve_stack.len() == 1).unwrap();
+        assert_eq!(partial.fixed_vars, [(2, true)]);
+        assert_eq!(partial.var_map, [3, 4, 5]);
+        assert_eq!(results.last().unwrap().bve_stack.len(), 3);
+    }
+
+    #[test]
+    fn deadline_during_clause_simplification_and_probing() {
+        let duplicate = vec![vec![1, 2], vec![1, 2], vec![-1, 3], vec![-1, 3]];
+        let results = sweep_deadlines(3, duplicate, |s| s.subsumption_eliminate(4));
+        assert_eq!(results[1].stats.subsumptions, 1);
+        assert_eq!(results.last().unwrap().stats.subsumptions, 2);
+
+        let forced = vec![vec![1, 2], vec![1, -2], vec![-3, 4], vec![-3, -4]];
+        let results = sweep_deadlines(4, forced.clone(), |s| s.self_subsuming_resolve(4));
+        assert_eq!(results[1].stats.self_subsumptions, 1);
+        assert_eq!(results.last().unwrap().stats.self_subsumptions, 2);
+        let results = sweep_deadlines(4, forced, |s| s.failed_literal_probe(4));
+        assert_eq!(results[1].stats.failed_literals, 1);
+        assert_eq!(results.last().unwrap().stats.failed_literals, 2);
+
+        let unsat = vec![vec![1, 2], vec![1, -2], vec![-1, 2], vec![-1, -2]];
+        sweep_deadlines(2, unsat, |s| s.failed_literal_probe(4));
+        sweep_deadlines(2, vec![vec![1, 2], vec![-1, 2]], |s| s.failed_literal_probe(2));
+    }
+
+    #[test]
+    fn deadline_during_bve_commits_whole_pivots() {
+        let cycle = vec![vec![1, 2], vec![-1, 3], vec![-2, 4], vec![-3, -4]];
+        let results = sweep_deadlines(4, cycle.clone(), |s| s.bounded_variable_eliminate(1));
+        assert!(results[0].bve_stack.is_empty());
+        // Each pivot takes one poll and two removals. Expiry during either
+        // removal must leave the saved parents and the new resolvent intact.
+        for result in &results[1..=3] {
+            assert_eq!(result.bve_stack.len(), 1);
+            assert_eq!(result.bve_stack[0].original_clauses, cycle[..2]);
+            assert_eq!(result.var_map, [2, 3, 4]);
+            assert_eq!(result.clauses, [vec![-1, 3], vec![-2, -3], vec![1, 2]]);
+        }
+        for result in &results[4..=6] {
+            assert_eq!(result.bve_stack.len(), 2);
+            assert_eq!(result.bve_stack[1].original_clauses, [vec![2, 3], vec![-2, 4]]);
+            assert_eq!(result.var_map, [3, 4]);
+        }
+        assert_eq!(results.last().unwrap().bve_stack.len(), 3);
+    }
+
+    #[test]
+    fn bve_must_not_resolve_a_clause_with_itself() {
+        sweep_deadlines(1, vec![vec![1, -1]], run_passes);
+    }
+
+    #[test]
+    fn tautological_parent_cannot_strengthen_another_clause() {
+        sweep_deadlines(1, vec![vec![1, -1], vec![1]], |s| s.self_subsuming_resolve(2));
+    }
+
+    #[test]
+    fn preprocessing_clause_limits() {
+        let clauses = vec![vec![1], vec![-1, 2]];
+        for cap in 0..=2 {
+            let result = preprocess_limited(2, clauses.clone(), None, cap);
+            assert_eq!(result.stats.unit_props, if cap < 2 { 0 } else { 2 });
+            check_reduction(2, &clauses, &result);
+        }
+
+        // One deleted clause must not count against any active-clause limit.
+        for cap in 0..=2 {
+            let clauses = vec![vec![3], vec![1, 2], vec![1, 2]];
+            let mut state = PreprocessState::new(3, clauses.clone());
+            state.unit_propagate();
+            state.subsumption_eliminate(cap);
+            assert_eq!(state.stats.subsumptions, usize::from(cap == 2));
+            check_reduction(3, &clauses, &state.finalize());
+
+            let clauses = vec![vec![3], vec![1, 2], vec![1, -2]];
+            let mut state = PreprocessState::new(3, clauses.clone());
+            state.unit_propagate();
+            state.self_subsuming_resolve(cap);
+            assert_eq!(state.stats.self_subsumptions, usize::from(cap == 2));
+            check_reduction(3, &clauses, &state.finalize());
+
+            let mut state = PreprocessState::new(3, clauses.clone());
+            state.unit_propagate();
+            state.failed_literal_probe(cap);
+            assert_eq!(state.stats.failed_literals, usize::from(cap == 2));
+            check_reduction(3, &clauses, &state.finalize());
+        }
+    }
+
+    #[test]
+    fn bve_pair_and_growth_limits() {
+        let clauses = vec![vec![1, 3], vec![-1, 3], vec![2, 3], vec![2, 4], vec![-2, 4]];
+        for cap in 0..=2 {
+            let mut state = PreprocessState::new(4, clauses.clone());
+            state.bounded_variable_eliminate(cap);
+            assert_eq!(state.bve_stack.len(), cap);
+            check_reduction(4, &clauses, &state.finalize());
+        }
+
+        // Six non-tautological resolvents would replace only five clauses.
+        let clauses = vec![vec![1, 2], vec![1, 3], vec![-1, 2], vec![-1, 3], vec![-1, 2, 3]];
+        let mut state = PreprocessState::new(3, clauses.clone());
+        state.bounded_variable_eliminate(6);
+        assert!(state.bve_stack.is_empty());
+        check_reduction(3, &clauses, &state.finalize());
+    }
+
+    #[test]
+    fn bve_rechecks_pair_limit_after_elimination() {
+        // Both products start at two. Eliminating 1 raises the product for 2 to three.
+        let clauses = vec![vec![1, 2], vec![-1, 3], vec![-1, 4], vec![2, 3], vec![-2, 4]];
+        let mut state = PreprocessState::new(4, clauses.clone());
+        state.bounded_variable_eliminate(2);
+        assert_eq!(state.bve_stack.len(), 1);
+        assert_eq!(state.bve_stack[0].var, 1);
+        check_reduction(4, &clauses, &state.finalize());
     }
 
     /// The critical correctness test: preprocess, then verify the reconstructed
@@ -1088,6 +1313,7 @@ mod tests {
         assert!(result.stats.stopped_at_deadline);
         assert_eq!(result.num_vars, 3);
         assert_eq!(result.clauses.len(), 3);
+        check_reduction(3, &clauses, &result);
         // The same formula with no deadline is solved outright.
         let full = preprocess(3, clauses);
         assert!(!full.stats.stopped_at_deadline);
@@ -1469,10 +1695,10 @@ mod tests {
         match name {
             "unit_propagate" => { state.unit_propagate(); }
             "pure_literal_eliminate" => { state.pure_literal_eliminate(); }
-            "subsumption_eliminate" => state.subsumption_eliminate(),
-            "self_subsuming_resolve" => state.self_subsuming_resolve(),
-            "bounded_variable_eliminate" => state.bounded_variable_eliminate(),
-            "failed_literal_probe" => state.failed_literal_probe(),
+            "subsumption_eliminate" => state.subsumption_eliminate(50_000),
+            "self_subsuming_resolve" => state.self_subsuming_resolve(50_000),
+            "bounded_variable_eliminate" => state.bounded_variable_eliminate(1000),
+            "failed_literal_probe" => state.failed_literal_probe(50_000),
             _ => unreachable!("unknown pipeline {name}"),
         }
         state.finalize()
