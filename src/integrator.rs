@@ -117,7 +117,8 @@ impl PiController {
         let p = 3.0; // BS3 order
         PiController {
             prev_err: 1.0,
-            dt: 1.0, // start at dt=1.0 — let the controller find the right scale
+            // start at dt=1.0 (within the allowed range) and let the controller find the scale
+            dt: 1.0f64.max(dt_min).min(dt_max),
             safety: 0.9,
             beta1: 0.6 / (p + 1.0), // 0.15
             beta2: 0.2 / (p + 1.0), // 0.05
@@ -161,7 +162,7 @@ impl PiController {
     /// Reset controller state (e.g., after a restart).
     pub fn reset(&mut self) {
         self.prev_err = 1.0;
-        self.dt = 1.0;
+        self.dt = 1.0f64.max(self.dt_min).min(self.dt_max);
     }
 }
 
@@ -422,11 +423,14 @@ pub fn bs3_step_with_pi(
 
     let (accepted, _new_dt) = pi.propose(err_max);
 
-    if accepted {
+    // A step at the minimum size cannot be shrunk: retrying it would repeat forever.
+    if accepted || dt <= pi.dt_min {
         // Update c_m for solution checking
         derivs.c_m.copy_from_slice(&fsal.derivs.c_m);
-        fsal.valid = true;
+        let adjusted_at = state.last_alpha_adjust_t;
         post_step(state, params, dt);
+        // An alpha_m adjustment changes dx_l and may reset x_l, so k4 is stale then.
+        fsal.valid = state.last_alpha_adjust_t == adjusted_at;
         (dt, err_max)
     } else {
         // Reject: restore old state
@@ -1092,6 +1096,32 @@ mod tests {
             assert!((state.x_s[m] - expected).abs() < 1e-12);
             assert!((with_engine.x_s[m] - expected).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn exact_short_memory_update_is_the_limit_of_small_euler_steps() {
+        let p = Params::default();
+        // (x_s, C_m, dt): growth and decay, staying strictly inside [0, 1].
+        for (x0, c_m, dt) in [(0.3, 0.5, 0.05), (0.6, 0.1, 0.1), (0.0, 0.9, 0.2), (0.9, 0.0, 0.1)] {
+            let exact = analytical_xs(x0, c_m, dt, p.beta, p.epsilon, p.gamma);
+            assert!(exact > 0.0 && exact < 1.0);
+            let error = |steps: usize| {
+                let h = dt / steps as f64;
+                let x = (0..steps).fold(x0, |x, _| {
+                    x + h * p.beta * (x + p.epsilon) * (c_m - p.gamma)
+                });
+                (x - exact).abs()
+            };
+            for steps in [200, 400, 800, 1600] {
+                let ratio = error(steps) / error(2 * steps);
+                assert!((1.9..2.1).contains(&ratio), "order ratio {ratio}");
+            }
+            assert!(error(100_000) < 1e-5);
+        }
+        // Past the bounds the result is clamped.
+        assert_eq!(analytical_xs(0.9, 1.0, 10.0, p.beta, p.epsilon, p.gamma), 1.0);
+        assert_eq!(analytical_xs(0.1, 0.0, 10.0, p.beta, p.epsilon, p.gamma), 0.0);
+        assert_eq!(analytical_xs(0.5, 1.0, 1024.0, p.beta, p.epsilon, p.gamma), 1.0);
     }
 
     #[test]
