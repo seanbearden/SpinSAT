@@ -939,12 +939,15 @@ ORDER BY ru.timestamp;</textarea>
 
             // Compute summary stats
             let totalInst = data.values.length;
-            let spinSolved = 0, compHasBest = 0;
+            let spinSolved = 0, compHasBest = 0, faster = 0;
             const ratios = [];
             data.values.forEach(row => {
                 if (row[6] === 'SATISFIABLE') spinSolved++;
                 if (row[10] !== null) compHasBest++;
-                if (row[11] !== null) ratios.push(row[11]);
+                if (row[11] !== null) {
+                    ratios.push(row[11]);
+                    if (row[7] < row[10]) faster++; // the ratio is rounded
+                }
             });
 
             // Median, because a few puzzles the competition solved in milliseconds
@@ -952,7 +955,6 @@ ORDER BY ru.timestamp;</textarea>
             ratios.sort((a, b) => a - b);
             const mid = ratios.length >> 1;
             const median = ratios.length % 2 ? ratios[mid] : (ratios[mid - 1] + ratios[mid]) / 2;
-            const faster = ratios.filter(r => r < 1).length;
 
             const statsHtml = [
                 `<span class="es-item">Instances: <span class="es-value">${totalInst}</span></span>`,
