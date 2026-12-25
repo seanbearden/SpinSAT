@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.11](https://github.com/seanbearden/SpinSAT/compare/v0.5.10...v0.5.11) - 2026-12-25
+
+### Added
+
+- add v0.5.9 benchmark results to the dashboard
+
+### Fixed
+
+- count faster puzzles from the times, not the rounded ratio
+- show competition times on the dashboard and file cloud results under their puzzle
+
 ## [0.5.10](https://github.com/seanbearden/SpinSAT/compare/v0.5.9...v0.5.10) - 2026-12-25
 
 ### Fixed
