@@ -402,8 +402,10 @@ gh release upload <tag> benchmarks.db --clobber
 # 2. Trigger a redeploy (any of these will work)
 gh workflow run "Deploy Dashboard"                    # manual trigger
 # OR push a change to docs/dashboard/                # auto-triggers on path
-# OR merge a release-plz PR                          # auto-triggers on release
+# OR merge a release-plz PR                          # release-plz.yml starts the deploy
 ```
+
+The deploy runs `scripts/build_dashboard_db.py`, which keeps only the instances SpinSAT was run on, so the page loads quickly. The release keeps the full database.
 
 **Dashboard source**: `docs/dashboard/index.html` (sql.js, Chart.js)
 - Do NOT commit `benchmarks.db` to `docs/dashboard/` — it bloats git history

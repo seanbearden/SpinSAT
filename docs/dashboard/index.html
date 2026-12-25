@@ -249,6 +249,7 @@
         <header>
             <h1>SpinSAT Benchmark Dashboard</h1>
             <p>DMM-based SAT solver — performance tracking and competition comparison</p>
+            <p id="freshness" style="display: none"></p>
         </header>
 
         <div id="loading">
@@ -381,16 +382,24 @@ ORDER BY ru.timestamp;</textarea>
 
         function getDbUrl() { return DB_FILENAME; }
 
+        async function fetchDb(url) {
+            const resp = await fetch(url);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            return new Uint8Array(await resp.arrayBuffer());
+        }
+
         async function initDb() {
-            const SQL = await initSqlJs({
-                locateFile: file => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.11.0/${file}`
-            });
-            const dbUrl = getDbUrl();
+            // Datasette Lite runs on another site, so it needs the full address.
+            const dbUrl = new URL(getDbUrl(), location.href).href;
             try {
-                const resp = await fetch(dbUrl);
-                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-                const buf = await resp.arrayBuffer();
-                db = new SQL.Database(new Uint8Array(buf));
+                // Load the SQL engine and the data side by side.
+                const [SQL, data] = await Promise.all([
+                    initSqlJs({
+                        locateFile: file => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.11.0/${file}`
+                    }),
+                    fetchDb(dbUrl),
+                ]);
+                db = new SQL.Database(data);
                 const datasetteUrl = `https://lite.datasette.io/?url=${encodeURIComponent(dbUrl)}`;
                 document.querySelectorAll('#datasette-link, #footer-datasette').forEach(el => {
                     el.href = datasetteUrl;
@@ -503,12 +512,32 @@ ORDER BY ru.timestamp;</textarea>
 
         function renderDashboard() {
             detectSchema();
+            renderFreshness();
             renderStats();
             renderRunsTable();
             renderPar2Chart();
             renderSizeChart();
             renderVersionTable();
             initExplorer();
+        }
+
+        // Say which solver version the results come from, so old numbers are
+        // never read as the current release's.
+        function renderFreshness() {
+            const newest = query("SELECT solver_version, substr(timestamp, 1, 10) FROM runs ORDER BY timestamp DESC LIMIT 1").values[0];
+            if (!newest) return;
+            const [version, date] = newest;
+            const site = query("SELECT release, built_at FROM site_info").values[0] || [];
+            const release = site.length === 2 ? site[0] : null;
+            let text = `Newest results: v${version}, ${date}.`;
+            if (release) {
+                text += ` Latest release: ${release}.`;
+                if (release !== `v${version}`) text += ` ${release} has not been benchmarked here yet.`;
+                text += ` Page built ${site[1]}.`;
+            }
+            const el = document.getElementById('freshness');
+            el.textContent = text;
+            el.style.display = 'block';
         }
 
         function renderStats() {

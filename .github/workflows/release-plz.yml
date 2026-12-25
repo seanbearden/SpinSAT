@@ -101,3 +101,17 @@ jobs:
         run: gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -qx spinsat
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  refresh-dashboard:
+    name: Republish the dashboard
+    needs: build-binary
+    if: always() && needs.build-binary.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Start the dashboard deploy
+        run: gh workflow run deploy-pages.yml --ref main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
