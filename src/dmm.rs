@@ -178,7 +178,7 @@ impl DmmState {
         // x_l decay transfer: preserve clause difficulty ranking
         // x_l_new = 1.0 + decay * (x_l_old - 1.0)
         for xl in self.x_l.iter_mut() {
-            *xl = 1.0 + xl_decay * (*xl - 1.0);
+            *xl = (1.0 + xl_decay * (*xl - 1.0)).clamp(1.0, self.max_xl);
         }
 
         self.x_s = vec![0.0; m];
@@ -197,7 +197,7 @@ impl DmmState {
 
         // x_l decay transfer: preserve clause difficulty ranking
         for xl in self.x_l.iter_mut() {
-            *xl = 1.0 + xl_decay * (*xl - 1.0);
+            *xl = (1.0 + xl_decay * (*xl - 1.0)).clamp(1.0, self.max_xl);
         }
 
         self.x_s = vec![0.0; m];
@@ -315,7 +315,8 @@ impl DmmState {
 #[inline]
 pub fn clause_constraint(formula: &Formula, m: usize, v: &[f64]) -> f64 {
     let clause = formula.clause(m);
-    let mut min_val = f64::MAX;
+    // 1 - q v is at most 2, so an empty clause gets C_m = 1 (never satisfied).
+    let mut min_val = 2.0;
     for &(var_idx, polarity) in clause {
         let val = 1.0 - polarity * v[var_idx];
         if val < min_val {
@@ -380,10 +381,11 @@ pub fn compute_derivatives(
             l_vals[i] = 0.5 * (1.0 - polarity * state.v[var_idx]);
         }
 
-        // Find minimum and second minimum in one pass
-        let mut min_val = f64::MAX;
+        // Find minimum and second minimum in one pass. Both start at 1, the largest
+        // value of L: a missing literal (unit or empty clause) counts as false.
+        let mut min_val = 1.0;
         let mut min_idx = 0;
-        let mut second_min_val = f64::MAX;
+        let mut second_min_val = 1.0;
         for i in 0..k {
             if l_vals[i] < min_val {
                 second_min_val = min_val;
@@ -407,6 +409,9 @@ pub fn compute_derivatives(
         let skip_threshold = params.activity_threshold;
         if skip_threshold > 0.0 && c_m < skip_threshold && state.x_s[m] < skip_threshold {
             continue;
+        }
+        if k == 0 {
+            continue; // no variables to push
         }
 
         // Voltage derivatives — fused gradient + rigidity

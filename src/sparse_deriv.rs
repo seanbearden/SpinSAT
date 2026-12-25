@@ -194,7 +194,11 @@ impl SparseDerivEngine {
                 derivs.dx_s[orig] =
                     params.beta * (state.x_s[orig] + params.epsilon) * (cm - params.gamma);
                 derivs.dx_l[orig] = state.alpha_m[orig] * (cm - params.delta);
-                self.scratch.fs[ci] = state.x_l[orig] * state.x_s[orig];
+                self.scratch.fs[ci] = if is_skipped(params, cm, state.x_s[orig]) {
+                    0.0
+                } else {
+                    state.x_l[orig] * state.x_s[orig]
+                };
             }
 
             // Phase 4: Gradient SpMV
@@ -214,6 +218,9 @@ impl SparseDerivEngine {
                 for ci in 0..gs {
                     if self.scratch.cmp[pos][ci] > 0.5 {
                         let orig = self.groups[gi].clause_map[ci];
+                        if is_skipped(params, derivs.c_m[orig], state.x_s[orig]) {
+                            continue;
+                        }
                         let var_idx = self.groups[gi].mi[pos][ci];
                         let polarity = self.groups[gi].mn[pos][ci] * 2.0;
                         let r_nm = 0.5 * (polarity - state.v[var_idx]);
@@ -229,16 +236,27 @@ impl SparseDerivEngine {
     }
 }
 
+/// Activity-based clause skipping, as in `compute_derivatives`.
+#[inline]
+fn is_skipped(params: &Params, c_m: f64, x_s: f64) -> bool {
+    let threshold = params.activity_threshold;
+    threshold > 0.0 && c_m < threshold && x_s < threshold
+}
+
 /// Compute min, c_others, and cmp arrays from l_vals.
 /// Dispatches to specialized k=2, k=3, or generic path.
 fn compute_min(k: usize, gs: usize, scratch: &mut Scratch) {
     match k {
+        0 => {
+            // Empty clauses are never satisfied
+            scratch.c_m_local[..gs].fill(1.0);
+        }
         1 => {
             // Unit clauses: min is the only literal
             for ci in 0..gs {
                 scratch.c_m_local[ci] = scratch.l_vals[0][ci];
                 scratch.cmp[0][ci] = 1.0;
-                scratch.c_others[0][ci] = f64::MAX; // no other literals
+                scratch.c_others[0][ci] = 1.0; // no other literals: count them as false
             }
         }
         2 => {

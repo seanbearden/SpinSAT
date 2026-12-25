@@ -117,7 +117,8 @@ impl PiController {
         let p = 3.0; // BS3 order
         PiController {
             prev_err: 1.0,
-            dt: 1.0, // start at dt=1.0 — let the controller find the right scale
+            // start at dt=1.0 (within the allowed range) and let the controller find the scale
+            dt: 1.0f64.max(dt_min).min(dt_max),
             safety: 0.9,
             beta1: 0.6 / (p + 1.0), // 0.15
             beta2: 0.2 / (p + 1.0), // 0.05
@@ -161,7 +162,7 @@ impl PiController {
     /// Reset controller state (e.g., after a restart).
     pub fn reset(&mut self) {
         self.prev_err = 1.0;
-        self.dt = 1.0;
+        self.dt = 1.0f64.max(self.dt_min).min(self.dt_max);
     }
 }
 
@@ -422,11 +423,14 @@ pub fn bs3_step_with_pi(
 
     let (accepted, _new_dt) = pi.propose(err_max);
 
-    if accepted {
+    // A step at the minimum size cannot be shrunk: retrying it would repeat forever.
+    if accepted || dt <= pi.dt_min {
         // Update c_m for solution checking
         derivs.c_m.copy_from_slice(&fsal.derivs.c_m);
-        fsal.valid = true;
+        let adjusted_at = state.last_alpha_adjust_t;
         post_step(state, params, dt);
+        // An alpha_m adjustment changes dx_l and may reset x_l, so k4 is stale then.
+        fsal.valid = state.last_alpha_adjust_t == adjusted_at;
         (dt, err_max)
     } else {
         // Reject: restore old state

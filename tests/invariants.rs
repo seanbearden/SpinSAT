@@ -50,9 +50,18 @@ fn planted(n: usize, m: usize, k: usize, seed: u64) -> Vec<Vec<i32>> {
         }
         let clause: Vec<i32> = vars
             .iter()
-            .map(|&v| if rng.next() & 1 == 1 { v as i32 + 1 } else { -(v as i32 + 1) })
+            .map(|&v| {
+                if rng.next() & 1 == 1 {
+                    v as i32 + 1
+                } else {
+                    -(v as i32 + 1)
+                }
+            })
             .collect();
-        if clause.iter().any(|&l| hidden[l.unsigned_abs() as usize - 1] == (l > 0)) {
+        if clause
+            .iter()
+            .any(|&l| hidden[l.unsigned_abs() as usize - 1] == (l > 0))
+        {
             clauses.push(clause);
         }
     }
@@ -80,7 +89,13 @@ enum Entry {
 }
 
 fn entries() -> Vec<Entry> {
-    let methods = [Method::Euler, Method::Trapezoid, Method::Rk4, Method::Bs3, Method::Strang];
+    let methods = [
+        Method::Euler,
+        Method::Trapezoid,
+        Method::Rk4,
+        Method::Bs3,
+        Method::Strang,
+    ];
     let mut all = vec![Entry::Bs3PiLoop, Entry::Bs3PiSparse];
     for m in methods {
         all.extend([Entry::Plain(m), Entry::Loop(m), Entry::Sparse(m)]);
@@ -99,14 +114,20 @@ fn assert_state(state: &DmmState, derivs: &Derivatives, what: &str) {
         assert!(x >= 1.0 && x <= state.max_xl, "{what}: x_l={x}");
     }
     assert!(state.t.is_finite(), "{what}: t={}", state.t);
-    assert!(state.alpha_m.iter().all(|a| a.is_finite() && *a >= 1.0), "{what}: alpha_m");
+    assert!(
+        state.alpha_m.iter().all(|a| a.is_finite() && *a >= 1.0),
+        "{what}: alpha_m"
+    );
     for d in [&derivs.dv, &derivs.dx_s, &derivs.dx_l, &derivs.c_m] {
-        assert!(d.iter().all(|x| x.is_finite()), "{what}: derivative not finite");
+        assert!(
+            d.iter().all(|x| x.is_finite()),
+            "{what}: derivative not finite"
+        );
     }
 }
 
 /// Step until solved or `max_steps`, checking the invariants after every step.
-/// Returns (accepted and rejected steps, model).
+/// Returns (accepted and rejected steps, model, final voltages).
 fn run(
     entry: Entry,
     formula: &Formula,
@@ -114,7 +135,7 @@ fn run(
     seed: u64,
     max_xl: Option<f64>,
     max_steps: usize,
-) -> (usize, Option<Vec<bool>>) {
+) -> (usize, Option<Vec<bool>>, Vec<f64>) {
     let mut state = DmmState::new(formula, seed, params);
     state.init_short_memory(formula);
     if let Some(x) = max_xl {
@@ -133,32 +154,59 @@ fn run(
     for step in 1..=max_steps {
         let dt = match entry {
             Entry::Plain(m) => integration_step(
-                m, formula, &mut state, params, &mut derivs, &mut scratch, -1.0,
+                m,
+                formula,
+                &mut state,
+                params,
+                &mut derivs,
+                &mut scratch,
+                -1.0,
             ),
             Entry::Loop(m) | Entry::Sparse(m) => integration_step_with_engine(
-                m, formula, &mut state, params, &mut derivs, &mut scratch, -1.0, &mut engine,
-            ),
-            Entry::Bs3PiLoop | Entry::Bs3PiSparse => bs3_step_with_pi(
-                formula, &mut state, params, &mut derivs, &mut scratch, &mut fsal, &mut pi,
+                m,
+                formula,
+                &mut state,
+                params,
+                &mut derivs,
+                &mut scratch,
+                -1.0,
                 &mut engine,
-            )
-            .0,
+            ),
+            Entry::Bs3PiLoop | Entry::Bs3PiSparse => {
+                bs3_step_with_pi(
+                    formula,
+                    &mut state,
+                    params,
+                    &mut derivs,
+                    &mut scratch,
+                    &mut fsal,
+                    &mut pi,
+                    &mut engine,
+                )
+                .0
+            }
         };
         let what = format!("{entry:?} step {step}");
         // BS3 with PI control returns -dt for a rejected step.
-        assert!((params.dt_min..=params.dt_max).contains(&dt.abs()), "{what}: dt={dt}");
+        assert!(
+            (params.dt_min..=params.dt_max).contains(&dt.abs()),
+            "{what}: dt={dt}"
+        );
         assert_state(&state, &derivs, &what);
         if dt > 0.0 && is_solved(&derivs.c_m) {
             let model = extract_assignment(&state.v);
             if formula.verify(&model) {
                 for m in 0..formula.num_clauses() {
-                    assert!(clause_constraint(formula, m, &state.v) < 0.5, "{what}: clause {m}");
+                    assert!(
+                        clause_constraint(formula, m, &state.v) < 0.5,
+                        "{what}: clause {m}"
+                    );
                 }
-                return (step, Some(model));
+                return (step, Some(model), state.v);
             }
         }
     }
-    (max_steps, None)
+    (max_steps, None, state.v)
 }
 
 fn params_for(formula: &Formula) -> Params {
@@ -187,7 +235,10 @@ fn every_method_stays_in_bounds_and_repeats_exactly() {
 fn every_method_stays_in_bounds_at_the_memory_cap() {
     for (_, n, clauses, _) in instances() {
         let formula = Formula::new(n, clauses);
-        let params = Params { alpha_interval: 2.0, ..params_for(&formula) };
+        let params = Params {
+            alpha_interval: 2.0,
+            ..params_for(&formula)
+        };
         for entry in entries() {
             run(entry, &formula, &params, 5, Some(3.0), 200);
         }
@@ -206,7 +257,12 @@ fn unit_clauses_stay_finite() {
         state.x_l = vec![100.0; 3];
         let mut derivs = Derivatives::new(2, 3);
         if sparse {
-            SparseDerivEngine::from_formula(&formula).compute(&formula, &state, &params, &mut derivs);
+            SparseDerivEngine::from_formula(&formula).compute(
+                &formula,
+                &state,
+                &params,
+                &mut derivs,
+            );
         } else {
             compute_derivatives(&formula, &state, &params, &mut derivs);
         }
@@ -224,7 +280,11 @@ fn empty_clause_is_unsatisfied_and_does_not_panic() {
     let params = Params::default();
     assert_eq!(clause_constraint(&formula, 1, &[0.0, 0.0]), 1.0);
     for entry in entries() {
-        assert_eq!(run(entry, &formula, &params, 1, None, 50).1, None, "{entry:?}");
+        assert_eq!(
+            run(entry, &formula, &params, 1, None, 50).1,
+            None,
+            "{entry:?}"
+        );
     }
 }
 
@@ -244,7 +304,13 @@ fn bs3_pi_accepts_a_step_at_the_minimum_step_size() {
     // Shrinking from dt=1 to dt_min by at least 0.9 per rejection takes under 50 tries.
     let accepted = (0..100).any(|_| {
         bs3_step_with_pi(
-            &formula, &mut state, &params, &mut derivs, &mut scratch, &mut fsal, &mut pi,
+            &formula,
+            &mut state,
+            &params,
+            &mut derivs,
+            &mut scratch,
+            &mut fsal,
+            &mut pi,
             &mut engine,
         )
         .0 > 0.0
@@ -266,7 +332,10 @@ fn bs3_pi_starts_inside_the_step_range() {
 #[test]
 fn bs3_pi_does_not_reuse_derivatives_of_a_modified_state() {
     let formula = Formula::new(20, planted(20, 86, 3, 1));
-    let params = Params { alpha_interval: 0.0, ..Params::default() };
+    let params = Params {
+        alpha_interval: 5.0,
+        ..Params::default()
+    };
     let mut state = DmmState::new(&formula, 3, &params);
     state.init_short_memory(&formula);
     state.max_xl = 1.01;
@@ -276,17 +345,32 @@ fn bs3_pi_does_not_reuse_derivatives_of_a_modified_state() {
     let mut pi = PiController::new(params.dt_min, params.dt_max);
     let mut engine = DerivEngine::Loop;
     let mut fresh = Derivatives::new(20, 86);
-    for _ in 0..50 {
-        bs3_step_with_pi(
-            &formula, &mut state, &params, &mut derivs, &mut scratch, &mut fsal, &mut pi,
+    let (mut reused, mut discarded) = (0, 0);
+    for _ in 0..200 {
+        let (dt, _) = bs3_step_with_pi(
+            &formula,
+            &mut state,
+            &params,
+            &mut derivs,
+            &mut scratch,
+            &mut fsal,
+            &mut pi,
             &mut engine,
         );
+        if dt > 0.0 && !fsal.valid {
+            discarded += 1;
+        }
         if fsal.valid {
+            reused += 1;
             compute_derivatives(&formula, &state, &params, &mut fresh);
             assert_eq!(fsal.derivs.dv, fresh.dv);
             assert_eq!(fsal.derivs.dx_l, fresh.dx_l);
         }
     }
+    assert!(
+        reused > 0 && discarded > 0,
+        "reused {reused}, discarded {discarded}"
+    );
 }
 
 #[test]
@@ -301,7 +385,11 @@ fn warm_restarts_keep_long_memory_in_bounds() {
             } else {
                 state.warm_restart(&formula, &[0.0; 3], 2, decay, 0.1);
             }
-            assert!(state.x_l[0] >= 1.0 && state.x_l[0] <= state.max_xl, "{}", state.x_l[0]);
+            assert!(
+                state.x_l[0] >= 1.0 && state.x_l[0] <= state.max_xl,
+                "{}",
+                state.x_l[0]
+            );
         }
     }
 }
@@ -318,7 +406,10 @@ fn reference(n: usize, clauses: &[Vec<i32>], s: &DmmState, p: &Params) -> Deriva
     for (m, clause) in clauses.iter().enumerate() {
         let q = |lit: i32| if lit > 0 { 1.0 } else { -1.0 };
         let var = |lit: i32| lit.unsigned_abs() as usize - 1;
-        let l: Vec<f64> = clause.iter().map(|&x| 0.5 * (1.0 - q(x) * s.v[var(x)])).collect();
+        let l: Vec<f64> = clause
+            .iter()
+            .map(|&x| 0.5 * (1.0 - q(x) * s.v[var(x)]))
+            .collect();
         let c = l.iter().copied().fold(1.0, f64::min);
         out.c_m[m] = c;
         out.dx_s[m] = p.beta * (s.x_s[m] + p.epsilon) * (c - p.gamma);
@@ -335,7 +426,11 @@ fn reference(n: usize, clauses: &[Vec<i32>], s: &DmmState, p: &Params) -> Deriva
                 .filter(|&(j, _)| j != i)
                 .fold(1.0, |a: f64, (_, &x)| a.min(x));
             let g = q(lit) * others;
-            let r = if first_min == Some(i) { 0.5 * (q(lit) - s.v[var(lit)]) } else { 0.0 };
+            let r = if first_min == Some(i) {
+                0.5 * (q(lit) - s.v[var(lit)])
+            } else {
+                0.0
+            };
             let c_factor = if p.rigidity_linear { 1.0 } else { c };
             out.dv[var(lit)] += s.x_l[m] * s.x_s[m] * g
                 + (1.0 + p.zeta * s.x_l[m]) * (1.0 - s.x_s[m]) * c_factor * r;
@@ -357,7 +452,10 @@ fn assert_close(a: &[f64], b: &[f64], what: &str) {
     assert_eq!(a.len(), b.len());
     for (i, (x, y)) in a.iter().zip(b).enumerate() {
         // 1e-12, relative for the large sums that x_l near its cap produces.
-        assert!((x - y).abs() <= 1e-12 * x.abs().max(1.0), "{what}[{i}]: {x} vs {y}");
+        assert!(
+            (x - y).abs() <= 1e-12 * x.abs().max(1.0),
+            "{what}[{i}]: {x} vs {y}"
+        );
     }
 }
 
@@ -418,8 +516,16 @@ fn right_hand_side_matches_the_slow_reference() {
 
 // --- Solver level ---
 
-const STRATEGIES: [&str; 8] =
-    ["euler", "trapezoid", "rk4", "bs3", "strang", "alternate", "probe", "auto"];
+const STRATEGIES: [&str; 8] = [
+    "euler",
+    "trapezoid",
+    "rk4",
+    "bs3",
+    "strang",
+    "alternate",
+    "probe",
+    "auto",
+];
 
 #[test]
 fn every_strategy_reports_only_satisfying_models() {
@@ -470,9 +576,16 @@ fn every_strategy_repeats_its_step_count_and_model() {
                     .output()
                     .unwrap();
                 let err = String::from_utf8(out.stderr).unwrap();
-                let steps = err.lines().find(|l| l.starts_with("c steps:")).unwrap().to_string();
+                let steps = err
+                    .lines()
+                    .find(|l| l.starts_with("c steps:"))
+                    .unwrap()
+                    .to_string();
                 let model = String::from_utf8(out.stdout).unwrap();
-                assert!(model.starts_with("s SATISFIABLE"), "{name} {strategy}: {model}");
+                assert!(
+                    model.starts_with("s SATISFIABLE"),
+                    "{name} {strategy}: {model}"
+                );
                 (steps, model)
             };
             assert_eq!(once(), once(), "{name} {strategy}");
