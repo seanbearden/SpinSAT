@@ -649,6 +649,15 @@ fi
         except Exception:
             pass
 
+        # The worker logs whether it could turn turbo off (often not, on a VM)
+        turbo_disabled = None
+        try:
+            result = self._ssh("grep 'Turbo boost:' /tmp/worker_stdout.log", timeout=10)
+            if getattr(result, "stdout", ""):
+                turbo_disabled = "DISABLED" in result.stdout
+        except Exception:
+            pass
+
         results = {
             "run_id": run_id,
             "tag": tag,
@@ -663,7 +672,7 @@ fi
                 "cpu_platform": f"Intel Ice Lake ({cpu_info})",
                 "zone": self.zone,
                 "spot": self.spot,
-                "turbo_disabled": True,
+                "turbo_disabled": turbo_disabled,
                 "parallelism": self.parallelism,
                 "instance_name": self.instance_name,
             },

@@ -142,12 +142,16 @@ run_worker() {
         else
             local s_line
             s_line=$(grep "^s " "$out_file" 2>/dev/null || true)
-            if echo "$s_line" | grep -q "SATISFIABLE"; then
+            # Whole line: "SATISFIABLE" is also part of "UNSATISFIABLE".
+            if echo "$s_line" | grep -qx "s SATISFIABLE"; then
                 status="SATISFIABLE"
-            elif echo "$s_line" | grep -q "UNSATISFIABLE"; then
+            elif echo "$s_line" | grep -qx "s UNSATISFIABLE"; then
                 status="UNSATISFIABLE"
             fi
         fi
+
+        # Keep the answer itself, so it can be checked after the VM is gone
+        cp "$out_file" "$RESULTS_DIR/${instance_name}.out"
 
         # Parse CNF header for vars/clauses
         local num_vars=0 num_clauses=0

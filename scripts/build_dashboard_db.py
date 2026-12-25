@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import json
 import re
 import shutil
 import sqlite3
@@ -40,6 +41,8 @@ COMPETITION_TIMES = (
     Path(__file__).parent.parent / "docs" / "dashboard-data" / "random_track_best.csv"
 )
 COMPETITION_TIMEOUT_S = 5000
+# Benchmark runs kept in the repository: {"run": {column: value}, "results": [...]}.
+RUNS_DIR = COMPETITION_TIMES.parent / "runs"
 
 
 def repair_hashes(conn: sqlite3.Connection) -> int:
@@ -59,6 +62,27 @@ def repair_hashes(conn: sqlite3.Connection) -> int:
                 (gbd_hash, run_id, name_hash),
             ).rowcount
     return fixed
+
+
+def insert(conn: sqlite3.Connection, table: str, row: dict[str, object]) -> None:
+    columns = ", ".join(row)
+    marks = ", ".join("?" * len(row))
+    conn.execute(f"INSERT INTO {table} ({columns}) VALUES ({marks})", tuple(row.values()))
+
+
+def add_runs(conn: sqlite3.Connection) -> int:
+    """Add the runs in RUNS_DIR that the release database does not have."""
+    added = 0
+    for path in sorted(RUNS_DIR.glob("*.json")):
+        data = json.loads(path.read_text())
+        run_id = data["run"]["run_id"]
+        if conn.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone():
+            continue
+        insert(conn, "runs", data["run"])
+        for result in data["results"]:
+            insert(conn, "results", {"run_id": run_id, **result})
+        added += 1
+    return added
 
 
 def add_competition_times(conn: sqlite3.Connection) -> None:
@@ -88,6 +112,7 @@ def build(source: Path, target: Path, release: str, commit: str) -> None:
             raise ValueError(f"{source} has no {', '.join(sorted(missing))} table")
         if not conn.execute("SELECT EXISTS (SELECT 1 FROM results)").fetchone()[0]:
             raise ValueError(f"{source} has no results")
+        print(f"{add_runs(conn)} runs added from {RUNS_DIR.name}/")
         fixed = repair_hashes(conn)
         if "competition_best" in tables:
             add_competition_times(conn)

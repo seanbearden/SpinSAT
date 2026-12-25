@@ -407,6 +407,8 @@ gh workflow run "Deploy Dashboard"                    # manual trigger
 
 The deploy runs `scripts/build_dashboard_db.py`, which keeps only the instances SpinSAT was run on, so the page loads quickly. It also adds the official 2017/2018 random-track times from `docs/dashboard-data/random_track_best.csv` (made by `scripts/build_competition_times.py`). The release keeps the full database.
 
+Runs that are not in the release database can be added as `docs/dashboard-data/runs/*.json` (`{"run": {column: value}, "results": [{column: value}]}`); the build script loads them and merging one redeploys the page. Use one file per instance family. The v0.5.9 runs are only there, not in Cloud SQL.
+
 **Dashboard source**: `docs/dashboard/index.html` (sql.js, Chart.js)
 - Do NOT commit `benchmarks.db` to `docs/dashboard/` — it bloats git history
 - GitHub Pages source is set to "GitHub Actions" in repo settings (not "Deploy from branch")
