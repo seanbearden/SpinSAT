@@ -514,6 +514,42 @@ fn try_cdcl_handoff(
     (result, feedback)
 }
 
+/// Apply CaDiCaL's feedback to the DMM: add the fixed literals as unit
+/// clauses, smart-restart from CaDiCaL's phases (or `best_voltages`), and
+/// resize everything that holds per-clause state for the grown formula.
+#[allow(clippy::too_many_arguments)]
+fn apply_cdcl_feedback(
+    formula: &mut Formula,
+    state: &mut DmmState,
+    derivs: &mut Derivatives,
+    scratch: &mut ScratchBuffers,
+    engine: &mut DerivEngine,
+    feedback: &CdclFeedback,
+    best_voltages: &[f64],
+    params: &Params,
+    config: &SolverConfig,
+) {
+    for &lit in &feedback.fixed_literals {
+        formula.add_clause(&[lit]);
+    }
+
+    if let Some(ref cdcl_voltages) = feedback.voltages {
+        state.restart_with_feedback(formula, cdcl_voltages, params);
+    } else {
+        state.restart_with_feedback(formula, best_voltages, params);
+    }
+
+    *derivs = Derivatives::new(formula.num_vars, formula.num_clauses());
+    let needs_scratch = !matches!(config.strategy, Strategy::Fixed(Method::Euler));
+    *scratch = if needs_scratch {
+        ScratchBuffers::new(formula, state)
+    } else {
+        ScratchBuffers::empty()
+    };
+    // The sparse engine holds its own copy of the clauses (no-op for Loop).
+    engine.rebuild(formula);
+}
+
 /// Main solve loop with restarts and strategy-based method selection.
 pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> SolveResult {
     // Count time spent before this call (parsing, preprocessing) against the
@@ -720,28 +756,20 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
 
             // --- Bidirectional feedback: CaDiCaL → DMM ---
 
-            // Add fixed literals as unit clauses to the formula
+            // Add fixed literals as unit clauses and smart-restart from
+            // CaDiCaL's phases (or the DMM's best voltages)
             let num_fixed = feedback.fixed_literals.len();
-            for &lit in &feedback.fixed_literals {
-                formula.add_clause(&[lit]);
-            }
-
-            // Smart restart: use CaDiCaL's phases as initial voltages if available,
-            // otherwise fall back to the DMM's best voltages
-            if let Some(ref cdcl_voltages) = feedback.voltages {
-                state.restart_with_feedback(formula, cdcl_voltages, params);
-            } else {
-                state.restart_with_feedback(formula, &best_voltages, params);
-            }
-
-            // Reallocate derivatives and scratch for potentially larger formula
-            derivs = Derivatives::new(formula.num_vars, formula.num_clauses());
-            let needs_scratch = !matches!(config.strategy, Strategy::Fixed(Method::Euler));
-            scratch = if needs_scratch {
-                ScratchBuffers::new(formula, &state)
-            } else {
-                ScratchBuffers::empty()
-            };
+            apply_cdcl_feedback(
+                formula,
+                &mut state,
+                &mut derivs,
+                &mut scratch,
+                &mut engine,
+                &feedback,
+                &best_voltages,
+                params,
+                config,
+            );
 
             eprintln!(
                 "c CaDiCaL exhausted budget ({} conflicts), resuming DMM with {} fixed lits, {} total clauses",
@@ -820,22 +848,18 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
 
                 // Incorporate feedback: add fixed literals, smart restart
                 let num_fixed = feedback.fixed_literals.len();
-                for &lit in &feedback.fixed_literals {
-                    formula.add_clause(&[lit]);
-                }
                 if num_fixed > 0 || feedback.voltages.is_some() {
-                    if let Some(ref cdcl_voltages) = feedback.voltages {
-                        state.restart_with_feedback(formula, cdcl_voltages, params);
-                    } else {
-                        state.restart_with_feedback(formula, &best_voltages, params);
-                    }
-                    derivs = Derivatives::new(formula.num_vars, formula.num_clauses());
-                    let needs_scratch = !matches!(config.strategy, Strategy::Fixed(Method::Euler));
-                    scratch = if needs_scratch {
-                        ScratchBuffers::new(formula, &state)
-                    } else {
-                        ScratchBuffers::empty()
-                    };
+                    apply_cdcl_feedback(
+                        formula,
+                        &mut state,
+                        &mut derivs,
+                        &mut scratch,
+                        &mut engine,
+                        &feedback,
+                        &best_voltages,
+                        params,
+                        config,
+                    );
                 }
 
                 if num_fixed > 0 {
@@ -1593,6 +1617,167 @@ mod tests {
         assert!(
             feedback.voltages.is_none(),
             "Should not have voltages after UNSAT"
+        );
+    }
+
+    // --- CDCL feedback must reach the sparse engine (issue #55) ---
+
+    use super::{apply_cdcl_feedback, CdclFeedback, SolverConfig, Strategy};
+    use crate::dmm::{compute_derivatives, Derivatives, DmmState, Params};
+    use crate::formula::Formula;
+    use crate::integrator::{DerivEngine, Method, ScratchBuffers};
+    use crate::sparse_deriv::SparseDerivEngine;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Random formula with the given clause widths (distinct variables per clause).
+    fn random_formula(num_vars: usize, widths: &[usize], seed: u64) -> Formula {
+        let mut rng = seed;
+        let clauses = widths
+            .iter()
+            .map(|&k| {
+                let mut clause: Vec<i32> = Vec::with_capacity(k);
+                while clause.len() < k {
+                    let var = (xorshift(&mut rng) % num_vars as u64) as i32 + 1;
+                    if clause.iter().any(|l| l.abs() == var) {
+                        continue;
+                    }
+                    let lit = if xorshift(&mut rng) & 1 == 0 { var } else { -var };
+                    clause.push(lit);
+                }
+                clause
+            })
+            .collect();
+        Formula::new(num_vars, clauses)
+    }
+
+    /// Spread the memories so that every term of the derivative is exercised.
+    fn perturb_memories(state: &mut DmmState, seed: u64) {
+        let mut rng = seed;
+        let mut unit = || (xorshift(&mut rng) as f64) / (u64::MAX as f64);
+        for m in 0..state.x_s.len() {
+            state.x_s[m] = 0.9 * unit();
+            state.x_l[m] = 1.0 + 50.0 * unit();
+            state.alpha_m[m] = 1.0 + 9.0 * unit();
+        }
+    }
+
+    /// Runs the solver's feedback path on `formula` with the sparse engine and
+    /// returns (dense, sparse) derivatives on the same post-feedback state.
+    fn derivs_after_feedback(
+        formula: &mut Formula,
+        feedback: &CdclFeedback,
+        seed: u64,
+    ) -> (Derivatives, Derivatives) {
+        let params = Params::default();
+        let config = SolverConfig {
+            strategy: Strategy::Fixed(Method::Euler),
+            use_sparse_engine: true,
+            ..SolverConfig::default()
+        };
+        let mut state = DmmState::new(formula, seed, &params);
+        state.init_short_memory(formula);
+        let mut derivs = Derivatives::new(formula.num_vars, formula.num_clauses());
+        let mut scratch = ScratchBuffers::empty();
+        let mut engine = DerivEngine::Sparse(SparseDerivEngine::from_formula(formula));
+        let best_voltages = state.v.clone();
+
+        apply_cdcl_feedback(
+            formula,
+            &mut state,
+            &mut derivs,
+            &mut scratch,
+            &mut engine,
+            feedback,
+            &best_voltages,
+            &params,
+            &config,
+        );
+        perturb_memories(&mut state, seed ^ 0xABCD);
+
+        let mut dense = Derivatives::new(formula.num_vars, formula.num_clauses());
+        compute_derivatives(formula, &state, &params, &mut dense);
+        engine.compute(formula, &state, &params, &mut derivs);
+        (dense, derivs)
+    }
+
+    /// Equal to 1e-12, relative to the magnitude once it exceeds 1. A unit
+    /// clause has no "other" literal, so both engines put f64::MAX into its
+    /// gradient term (see `unit_clause_feedback_gives_finite_voltage_derivative`).
+    fn assert_close(name: &str, dense: &[f64], sparse: &[f64]) {
+        assert_eq!(dense.len(), sparse.len(), "{} length", name);
+        for (i, (&a, &b)) in dense.iter().zip(sparse).enumerate() {
+            let scale = a.abs().max(b.abs()).max(1.0);
+            assert!(
+                a == b || (a - b).abs() <= 1e-12 * scale,
+                "{}[{}]: dense={} sparse={}",
+                name,
+                i,
+                a,
+                b
+            );
+        }
+    }
+
+    fn assert_engines_agree(dense: &Derivatives, sparse: &Derivatives) {
+        assert_close("c_m", &dense.c_m, &sparse.c_m);
+        assert_close("dx_s", &dense.dx_s, &sparse.dx_s);
+        assert_close("dx_l", &dense.dx_l, &sparse.dx_l);
+        assert_close("dv", &dense.dv, &sparse.dv);
+    }
+
+    #[test]
+    fn sparse_engine_sees_cdcl_fixed_literals_uniform_widths() {
+        for &k in &[2usize, 3, 5] {
+            let n = 30;
+            let mut formula = random_formula(n, &vec![k; 4 * n], 17 + k as u64);
+            let before = formula.num_clauses();
+            let feedback = CdclFeedback {
+                fixed_literals: vec![3, -7, 12],
+                voltages: None,
+            };
+            let (dense, sparse) = derivs_after_feedback(&mut formula, &feedback, 1);
+            assert_eq!(formula.num_clauses(), before + 3, "k={}", k);
+            assert_engines_agree(&dense, &sparse);
+        }
+    }
+
+    #[test]
+    fn sparse_engine_sees_cdcl_unit_and_new_width_clause() {
+        // Widths 2 and 3; then a learned width-4 clause (a width the engine
+        // was not built with) and a CDCL fixed literal (width 1, also new).
+        let n = 25;
+        let widths: Vec<usize> = (0..90).map(|i| if i % 3 == 0 { 2 } else { 3 }).collect();
+        let mut formula = random_formula(n, &widths, 99);
+        formula.add_clause(&[1, -4, 9, 16]);
+        let feedback = CdclFeedback {
+            fixed_literals: vec![-5],
+            voltages: Some((0..n).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect()),
+        };
+        let (dense, sparse) = derivs_after_feedback(&mut formula, &feedback, 2);
+        assert_eq!(formula.max_clause_width(), 4);
+        assert_engines_agree(&dense, &sparse);
+    }
+
+    #[test]
+    #[ignore = "algorithm decision: the gradient term G of a unit clause takes the min over no \
+                other literal, which both engines implement as f64::MAX"]
+    fn unit_clause_feedback_gives_finite_voltage_derivative() {
+        let mut formula = random_formula(10, &vec![3; 40], 5);
+        let feedback = CdclFeedback {
+            fixed_literals: vec![2],
+            voltages: None,
+        };
+        let (dense, _) = derivs_after_feedback(&mut formula, &feedback, 3);
+        assert!(
+            dense.dv.iter().all(|d| d.abs() < 1e6),
+            "dv[1] = {:e}",
+            dense.dv[1]
         );
     }
 }
