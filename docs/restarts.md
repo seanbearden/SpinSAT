@@ -51,3 +51,26 @@ default stays. Two of the three predictions held: `scaled` ≈ `off` at N = 1000
 prediction that both would beat `on20` at N = 1000 failed: with 300 s, the default solved 19/24, though it had
 solved only 9/24 at 200 s on the stage-2 formulas (a different set). At N = 1500, `scaled` never lost a pair to either other setting. Two of its ten solves came
 after one restart. A larger test at N ≥ 1500 is the way to settle it.
+
+## The larger test, and the new default (third test, 2026-12-24 evening)
+
+Fixed before it started (plan addendum 3): N = 1500, 600 s, 96 fresh planted formulas (ratio 4.3, p0 0.08, ζ = 0.01,
+seed 42), `on20` vs `scaled` (patience 120), pass mark an exact two-sided sign test p < 0.05 with `scaled` ahead. The
+size came from the 4-0 result above: about 15 split pairs with a win share near 0.8 gives p well under 0.05. Every
+model was checked.
+
+| Arm | Solved | PAR-2 (s) | Median restarts | Split pairs won |
+|---|---|---|---|---|
+| on20 | 29/96 | 900 | 10 | 7 |
+| scaled | 40/96 | 789 | 2 | 18 |
+
+Sign test on the 25 split pairs: p = 0.043. The pass mark is met, so the command line now uses
+`default_stagnation_patience(N) = max(20, ceil(0.08·N))` stagnation checks when `--stagnation-patience` is not given,
+with N the variables left after preprocessing. The prediction held in direction but not exactly: 25 split pairs
+instead of about 15, and a win share of 0.72 instead of about 0.8. Where both solved (22 formulas), the median steps
+ratio was 1.0, so the gain is formulas that a restart would have cut off, not faster solves; 14 of the 40 `scaled`
+solves still came after at least one restart.
+
+Limits of the evidence: one size (N = 1500) and one family. At N = 1000 (300 s) the scaled wait made no difference
+(19 vs 19), and below 251 variables the default is unchanged at 20. `SolverConfig::default()` (the library) keeps 20.
+Raw rows: `spinsat-lab/large-n-2026-12-24/results/patience2-final.jsonl` in the project files.

@@ -153,6 +153,17 @@ pub struct SolverConfig {
     pub trace_config: Option<crate::trace::TraceConfig>,
 }
 
+/// Restart patience (stagnation checks without a new best) that the command
+/// line uses when `--stagnation-patience` is not given: `ceil(0.08 * N)` with a
+/// floor of 20, so roughly 400·N steps without progress before a restart at the
+/// default check interval of 5,000 steps. At N = 1500 (planted 3-SAT, ratio 4.3,
+/// 600 s, 96 formulas) this solved 40 vs 29 with the fixed 20 (split pairs 18-7,
+/// sign test p = 0.043); see docs/restarts.md. Below 251 variables it is 20.
+pub fn default_stagnation_patience(num_vars: usize) -> u32 {
+    let scaled = (0.08 * num_vars as f64).ceil();
+    scaled.clamp(20.0, u32::MAX as f64 - 1.0) as u32
+}
+
 impl Default for SolverConfig {
     fn default() -> Self {
         SolverConfig {
@@ -1057,6 +1068,20 @@ fn cdcl_fallback(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_default_stagnation_patience_scales_with_n() {
+        use super::default_stagnation_patience as p;
+        assert_eq!(p(0), 20);
+        assert_eq!(p(100), 20);
+        assert_eq!(p(250), 20);
+        assert_eq!(p(251), 21);
+        assert_eq!(p(1000), 80);
+        assert_eq!(p(1500), 120);
+        assert_eq!(p(2000), 160);
+        // Never reaches the "restarts off" sentinel.
+        assert!(p(usize::MAX) < u32::MAX);
+    }
+
     use super::*;
 
     fn easy_formula() -> Formula {
