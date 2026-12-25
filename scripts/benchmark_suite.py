@@ -737,10 +737,10 @@ def record_to_db(results, solver_name, run_metadata):
         if cnf_path and os.path.exists(cnf_path):
             instance_hash = compute_instance_hash(cnf_path)
         else:
-            # Fallback: hash from instance name
-            instance_hash = hashlib.sha256(
-                inst.get("instance", "").encode()
-            ).hexdigest()
+            # Cloud results come back without the file: use the GBD hash in the
+            # name, and hash the name itself only when it has none.
+            name = inst.get("instance", "")
+            instance_hash = extract_gbd_hash(name) or hashlib.sha256(name.encode()).hexdigest()
 
         cursor.execute("""
             INSERT OR REPLACE INTO results

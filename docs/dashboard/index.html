@@ -324,6 +324,12 @@
                             <select id="filter-run"><option value="">Best across all</option></select>
                         </div>
                     </div>
+                    <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 12px">
+                        Competition times are the fastest solver's published time on each puzzle
+                        (2017 random track: CPU time; 2018: wall-clock time). SpinSAT ran later on
+                        different computers, and "best across all" takes the best of several runs,
+                        so read the ratio as a rough guide.
+                    </p>
                     <div id="explorer-stats" class="explorer-stats"></div>
                     <div class="table-scroll" id="table-explorer"></div>
                 </div>
@@ -933,19 +939,28 @@ ORDER BY ru.timestamp;</textarea>
 
             // Compute summary stats
             let totalInst = data.values.length;
-            let spinSolved = 0, compHasBest = 0, ratioSum = 0, ratioCount = 0;
+            let spinSolved = 0, compHasBest = 0;
+            const ratios = [];
             data.values.forEach(row => {
                 if (row[6] === 'SATISFIABLE') spinSolved++;
                 if (row[10] !== null) compHasBest++;
-                if (row[11] !== null) { ratioSum += row[11]; ratioCount++; }
+                if (row[11] !== null) ratios.push(row[11]);
             });
+
+            // Median, because a few puzzles the competition solved in milliseconds
+            // dominate an average of ratios.
+            ratios.sort((a, b) => a - b);
+            const mid = ratios.length >> 1;
+            const median = ratios.length % 2 ? ratios[mid] : (ratios[mid - 1] + ratios[mid]) / 2;
+            const faster = ratios.filter(r => r < 1).length;
 
             const statsHtml = [
                 `<span class="es-item">Instances: <span class="es-value">${totalInst}</span></span>`,
                 `<span class="es-item">SpinSAT solved: <span class="es-value">${spinSolved}</span></span>`,
                 `<span class="es-item">With comp. ref: <span class="es-value">${compHasBest}</span></span>`,
-                ratioCount > 0
-                    ? `<span class="es-item">Avg ratio (SpinSAT/Comp): <span class="es-value">${(ratioSum/ratioCount).toFixed(1)}x</span></span>`
+                ratios.length
+                    ? `<span class="es-item">Median ratio (SpinSAT/Comp): <span class="es-value">${median.toFixed(1)}x</span></span>
+                       <span class="es-item">SpinSAT faster on: <span class="es-value">${faster}</span></span>`
                     : '',
                 `<span class="es-item">Timeout: <span class="es-value">${timeout}s</span></span>`,
             ].filter(Boolean).join('');
