@@ -1095,6 +1095,32 @@ mod tests {
     }
 
     #[test]
+    fn exact_short_memory_update_is_the_limit_of_small_euler_steps() {
+        let p = Params::default();
+        // (x_s, C_m, dt): growth and decay, staying strictly inside [0, 1].
+        for (x0, c_m, dt) in [(0.3, 0.5, 0.05), (0.6, 0.1, 0.1), (0.0, 0.9, 0.2), (0.9, 0.0, 0.1)] {
+            let exact = analytical_xs(x0, c_m, dt, p.beta, p.epsilon, p.gamma);
+            assert!(exact > 0.0 && exact < 1.0);
+            let error = |steps: usize| {
+                let h = dt / steps as f64;
+                let x = (0..steps).fold(x0, |x, _| {
+                    x + h * p.beta * (x + p.epsilon) * (c_m - p.gamma)
+                });
+                (x - exact).abs()
+            };
+            for steps in [200, 400, 800, 1600] {
+                let ratio = error(steps) / error(2 * steps);
+                assert!((1.9..2.1).contains(&ratio), "order ratio {ratio}");
+            }
+            assert!(error(100_000) < 1e-5);
+        }
+        // Past the bounds the result is clamped.
+        assert_eq!(analytical_xs(0.9, 1.0, 10.0, p.beta, p.epsilon, p.gamma), 1.0);
+        assert_eq!(analytical_xs(0.1, 0.0, 10.0, p.beta, p.epsilon, p.gamma), 0.0);
+        assert_eq!(analytical_xs(0.5, 1.0, 1024.0, p.beta, p.epsilon, p.gamma), 1.0);
+    }
+
+    #[test]
     fn test_trapezoid_step() {
         let f = test_formula();
         let params = Params::default();
