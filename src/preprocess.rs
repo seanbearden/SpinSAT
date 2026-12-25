@@ -462,7 +462,8 @@ impl PreprocessState {
             }
         }
 
-        if mismatches == 1 {
+        // A tautological parent cannot justify deleting the opposite literal.
+        if mismatches == 1 && !clause_a.contains(&-resolved_lit) {
             Some(resolved_lit)
         } else {
             None
@@ -536,6 +537,11 @@ impl PreprocessState {
 
             if pos_clauses.is_empty() || neg_clauses.is_empty() {
                 // Pure literal — should have been caught already, but handle anyway
+                continue;
+            }
+
+            // A clause containing both polarities would resolve with itself.
+            if pos_clauses.iter().any(|&i| self.clauses[i].as_ref().unwrap().contains(&neg_lit)) {
                 continue;
             }
 
@@ -801,6 +807,52 @@ mod tests {
                 (lit > 0 && val) || (lit < 0 && !val)
             })
         })
+    }
+
+    fn check_reduction(n: usize, original: &[Vec<i32>], result: &PreprocessResult) {
+        fn assignments(n: usize) -> impl Iterator<Item = Vec<bool>> {
+            (0..1usize << n).map(move |bits| (0..n).map(|i| bits & (1 << i) != 0).collect())
+        }
+
+        assert_eq!(result.num_vars, result.var_map.len());
+        assert_eq!(result.stats.bve_eliminations, result.bve_stack.len());
+        let mut seen = HashSet::new();
+        for &v in result.var_map.iter()
+            .chain(result.fixed_vars.iter().map(|(v, _)| v))
+            .chain(result.bve_stack.iter().map(|e| &e.var))
+        {
+            assert!((1..=n).contains(&v) && seen.insert(v), "invalid variable {v}");
+        }
+        for elim in &result.bve_stack {
+            for pivot in [elim.var as i32, -(elim.var as i32)] {
+                assert!(elim.original_clauses.iter().any(|c| c.contains(&pivot)));
+            }
+        }
+
+        let mut reduced_sat = false;
+        for model in assignments(result.num_vars) {
+            if verify_assignment(&result.clauses, &model) {
+                reduced_sat = true;
+                let full = result.reconstruct_assignment(&model, n);
+                assert!(verify_assignment(original, &full), "{original:?}: {model:?} -> {full:?}");
+            }
+        }
+        assert_eq!(reduced_sat, assignments(n).any(|m| verify_assignment(original, &m)),
+            "{original:?} -> {:?}", result.clauses);
+    }
+
+    #[test]
+    fn bve_must_not_resolve_a_clause_with_itself() {
+        let clauses = vec![vec![1, -1]];
+        check_reduction(1, &clauses, &preprocess(1, clauses.clone()));
+    }
+
+    #[test]
+    fn tautological_parent_cannot_strengthen_another_clause() {
+        let clauses = vec![vec![1, -1], vec![1]];
+        let mut state = PreprocessState::new(1, clauses.clone());
+        state.self_subsuming_resolve();
+        check_reduction(1, &clauses, &state.finalize());
     }
 
     /// The critical correctness test: preprocess, then verify the reconstructed
