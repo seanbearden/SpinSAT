@@ -74,3 +74,15 @@ solves still came after at least one restart.
 Limits of the evidence: one size (N = 1500) and one family. At N = 1000 (300 s) the scaled wait made no difference
 (19 vs 19), and below 251 variables the default is unchanged at 20. `SolverConfig::default()` (the library) keeps 20.
 Raw rows: `spinsat-lab/large-n-2026-12-24/results/patience2-final.jsonl` in the project files.
+
+## Second size and the fixed solver (2026-12-25)
+
+Two follow-ups, each planned before it ran.
+
+- **N = 2000, 900 s, 48 formulas** (solver before PR #44): scaled 15/48, fixed 20 got 14/48, split pairs 4 to 3, p = 1. Too few
+  split pairs to tell, as the plan warned (it had about a 0.2 to 0.3 chance of passing even with a real gain).
+- **N = 1500, 600 s, 96 new formulas, on main after PR #44** (linear short-term memory update): scaled 43/96, fixed 20 got
+  21/96, split pairs 26 to 4, p = 0.0001. PAR-2 788 vs 989 s. The scaled default holds on the fixed solver, and the gain
+  is larger than before (I had predicted smaller). Where both solved, the scaled wait took 0.83 times the steps (median).
+
+All models were checked. Rows are in the project files under `spinsat-lab/large-n-2026-12-24/results/` (`patience3-final.jsonl`, `patience4-final.jsonl`).
