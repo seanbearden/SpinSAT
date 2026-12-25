@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'docs/dashboard/**'
+      - 'docs/dashboard-data/**'
       - 'scripts/build_dashboard_db.py'
       - '.github/workflows/deploy-pages.yml'
   # Manual refresh. release-plz.yml also starts this after each release: a

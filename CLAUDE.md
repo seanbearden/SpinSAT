@@ -405,7 +405,7 @@ gh workflow run "Deploy Dashboard"                    # manual trigger
 # OR merge a release-plz PR                          # release-plz.yml starts the deploy
 ```
 
-The deploy runs `scripts/build_dashboard_db.py`, which keeps only the instances SpinSAT was run on, so the page loads quickly. The release keeps the full database.
+The deploy runs `scripts/build_dashboard_db.py`, which keeps only the instances SpinSAT was run on, so the page loads quickly. It also adds the official 2017/2018 random-track times from `docs/dashboard-data/random_track_best.csv` (made by `scripts/build_competition_times.py`). The release keeps the full database.
 
 **Dashboard source**: `docs/dashboard/index.html` (sql.js, Chart.js)
 - Do NOT commit `benchmarks.db` to `docs/dashboard/` — it bloats git history

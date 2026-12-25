@@ -3,8 +3,9 @@
 
 The release asset `benchmarks.db` carries metadata for every known competition
 instance (~27 MB). The dashboard only needs the instances SpinSAT was actually
-run on, so this copies the database, drops the rest, and adds a `site_info`
-table saying which release and commit the page was built from.
+run on, so this copies the database, repairs results filed under a file name
+instead of a puzzle hash, adds the official competition times, drops the rest,
+and adds a `site_info` table saying which release and commit it was built from.
 
 Usage:
     python3 scripts/build_dashboard_db.py benchmarks.db docs/dashboard/benchmarks.db \
@@ -14,6 +15,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
+import re
 import shutil
 import sqlite3
 from contextlib import closing
@@ -32,6 +36,44 @@ INSTANCE_TABLES = {
 }
 # Paths on the benchmark machines; the dashboard never reads them.
 DROPPED_TABLES = ("instance_local",)
+COMPETITION_TIMES = (
+    Path(__file__).parent.parent / "docs" / "dashboard-data" / "random_track_best.csv"
+)
+COMPETITION_TIMEOUT_S = 5000
+
+
+def repair_hashes(conn: sqlite3.Connection) -> int:
+    """Give cloud results their puzzle's GBD hash back.
+
+    Runs recorded without the puzzle file at hand stored SHA-256 of the file
+    name. The run's own command line lists those names, and each starts with
+    the GBD hash, so the mapping is exact.
+    """
+    fixed = 0
+    commands = conn.execute("SELECT run_id, cli_command FROM runs WHERE cli_command IS NOT NULL")
+    for run_id, command in commands.fetchall():
+        for gbd_hash, rest in re.findall(r"([0-9a-f]{32})(-[^\s/]+\.cnf(?:\.xz)?)(?=\s|$)", command):
+            name_hash = hashlib.sha256((gbd_hash + rest).encode()).hexdigest()
+            fixed += conn.execute(
+                "UPDATE results SET instance_hash = ? WHERE run_id = ? AND instance_hash = ?",
+                (gbd_hash, run_id, name_hash),
+            ).rowcount
+    return fixed
+
+
+def add_competition_times(conn: sqlite3.Connection) -> None:
+    """Fill in official times for puzzles the database has none for."""
+    with COMPETITION_TIMES.open(newline="") as handle:
+        rows = [
+            (r["instance_hash"], r["best_solver"], float(r["best_time_s"]), r["competition"])
+            for r in csv.DictReader(handle)
+        ]
+    conn.executemany(
+        "INSERT OR IGNORE INTO competition_best"
+        " (instance_hash, best_solver, best_time_s, competition, timeout_s)"
+        f" VALUES (?, ?, ?, ?, {COMPETITION_TIMEOUT_S})",
+        rows,
+    )
 
 
 def build(source: Path, target: Path, release: str, commit: str) -> None:
@@ -46,6 +88,10 @@ def build(source: Path, target: Path, release: str, commit: str) -> None:
             raise ValueError(f"{source} has no {', '.join(sorted(missing))} table")
         if not conn.execute("SELECT EXISTS (SELECT 1 FROM results)").fetchone()[0]:
             raise ValueError(f"{source} has no results")
+        fixed = repair_hashes(conn)
+        if "competition_best" in tables:
+            add_competition_times(conn)
+        print(f"{fixed} results matched back to their puzzle")
         for table in DROPPED_TABLES:
             conn.execute(f"DROP TABLE IF EXISTS {table}")
         for table, column in INSTANCE_TABLES.items():
