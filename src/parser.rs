@@ -5,6 +5,8 @@ use crate::formula::Formula;
 
 /// Parse a DIMACS CNF file into a Formula.
 /// Supports arbitrary clause widths (k-SAT).
+/// Allows unused variables, an omitted final `0`, and a SATLIB `%` footer.
+/// The number of clauses must match the header, including empty clauses.
 pub fn parse_dimacs<P: AsRef<Path>>(path: P) -> Result<Formula, String> {
     let content = fs::read_to_string(path).map_err(|e| format!("Failed to read file: {}", e))?;
 
@@ -14,39 +16,56 @@ pub fn parse_dimacs<P: AsRef<Path>>(path: P) -> Result<Formula, String> {
     let mut current_clause: Vec<i32> = Vec::new();
     let mut header_found = false;
 
-    for line in content.lines() {
+    for (index, line) in content.lines().enumerate() {
+        let line_no = index + 1;
         let line = line.trim();
-        if line.is_empty() || line.starts_with('c') || line.starts_with('%') {
+        if line.is_empty() || line.starts_with('c') {
             continue;
         }
-        if line.starts_with("p cnf") || line.starts_with("p CNF") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 4 {
-                return Err("Invalid header line".into());
+        if line.starts_with('%') {
+            break;
+        }
+        let mut tokens = line.split_whitespace().peekable();
+        if tokens.peek() == Some(&"p") {
+            if header_found {
+                return Err(format!("Duplicate 'p cnf' header on line {line_no}"));
             }
-            num_vars = parts[2]
-                .parse()
-                .map_err(|_| "Invalid variable count".to_string())?;
-            num_clauses = parts[3]
-                .parse()
-                .map_err(|_| "Invalid clause count".to_string())?;
+            tokens.next();
+            if !tokens
+                .next()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("cnf"))
+            {
+                return Err(format!("Expected a 'p cnf' header on line {line_no}"));
+            }
+            num_vars = tokens
+                .next()
+                .and_then(|token| token.parse().ok())
+                .filter(|&count| count <= i32::MAX as usize)
+                .ok_or_else(|| format!("Invalid variable count on line {line_no}"))?;
+            num_clauses = tokens
+                .next()
+                .and_then(|token| token.parse().ok())
+                .ok_or_else(|| format!("Invalid clause count on line {line_no}"))?;
+            if tokens.next().is_some() {
+                return Err(format!("Unexpected field in header on line {line_no}"));
+            }
             header_found = true;
             continue;
         }
         if !header_found {
-            continue;
+            return Err(format!("No 'p cnf' header before data on line {line_no}"));
         }
 
-        // Parse clause literals
-        for token in line.split_whitespace() {
-            let lit: i32 = match token.parse() {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
+        for token in tokens {
+            let lit: i32 = token
+                .parse()
+                .map_err(|_| format!("Invalid literal '{token}' on line {line_no}"))?;
             if lit == 0 {
-                if !current_clause.is_empty() {
-                    clauses.push(std::mem::take(&mut current_clause));
-                }
+                clauses.push(std::mem::take(&mut current_clause));
+            } else if lit.unsigned_abs() as usize > num_vars {
+                return Err(format!(
+                    "Literal {lit} on line {line_no} exceeds declared variable count {num_vars}"
+                ));
             } else {
                 current_clause.push(lit);
             }
@@ -62,11 +81,10 @@ pub fn parse_dimacs<P: AsRef<Path>>(path: P) -> Result<Formula, String> {
     }
 
     if clauses.len() != num_clauses {
-        eprintln!(
-            "c Warning: header says {} clauses, found {}",
-            num_clauses,
+        return Err(format!(
+            "Header declares {num_clauses} clauses, found {}",
             clauses.len()
-        );
+        ));
     }
 
     Ok(Formula::new(num_vars, clauses))
@@ -94,12 +112,35 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_multiline_clause() {
-        let cnf = "p cnf 3 1\n1 -2\n3 0\n";
+    fn test_parse_whitespace_comments_and_clause_boundaries() {
+        // Comments and blank lines do not interrupt a split clause; each 0
+        // closes a clause even when the next one starts on the same line.
+        let cnf = "\tc before header\r\n\r\np\tcnf\t5\t3\r\nc after header\r\n\
+                   1\t-2\r\n\r\nc within clause\r\n3 0 -5 0\t4 0\r\nc after data\r\n";
         let f = write_temp_cnf(cnf);
         let formula = parse_dimacs(f.path()).unwrap();
-        assert_eq!(formula.num_clauses(), 1);
-        assert_eq!(formula.clause_width(0), 3);
+        assert_eq!(formula.num_vars, 5);
+        assert_eq!(
+            formula.into_raw_clauses(),
+            [vec![1, -2, 3], vec![-5], vec![4]]
+        );
+    }
+
+    #[test]
+    fn test_parse_unused_variables() {
+        // A header may declare variables that never occur, including at the end.
+        let f = write_temp_cnf("p cnf 8 1\n2 0\n");
+        let formula = parse_dimacs(f.path()).unwrap();
+        assert_eq!(formula.num_vars, 8);
+        assert_eq!(formula.into_raw_clauses(), [vec![2]]);
+    }
+
+    #[test]
+    fn test_parse_empty_clauses() {
+        // Every zero terminates a clause, even with no preceding literals.
+        let f = write_temp_cnf("p cnf 1 3\n0\n1 0 0\n");
+        let formula = parse_dimacs(f.path()).unwrap();
+        assert_eq!(formula.into_raw_clauses(), [vec![], vec![1], vec![]]);
     }
 
     #[test]
@@ -120,10 +161,11 @@ mod tests {
 
     #[test]
     fn test_parse_with_percent_lines() {
-        let cnf = "p cnf 2 1\n1 2 0\n%\n0\n";
+        // SATLIB trailers are not input clauses, even if they look like one.
+        let cnf = "p cnf 2 1\n1 2 0\n%\n0\n-1 0\n";
         let f = write_temp_cnf(cnf);
         let formula = parse_dimacs(f.path()).unwrap();
-        assert_eq!(formula.num_clauses(), 1);
+        assert_eq!(formula.into_raw_clauses(), [vec![1, 2]]);
     }
 
     #[test]
@@ -144,7 +186,7 @@ mod tests {
         let cnf = "p cnf 3 1\n1 -2 3\n";
         let f = write_temp_cnf(cnf);
         let formula = parse_dimacs(f.path()).unwrap();
-        // Should still parse the unterminated clause
-        assert_eq!(formula.num_clauses(), 1);
+        // End of input closes the nonempty final clause without an explicit 0.
+        assert_eq!(formula.into_raw_clauses(), [vec![1, -2, 3]]);
     }
 }

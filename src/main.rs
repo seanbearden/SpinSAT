@@ -322,7 +322,7 @@ fn main() {
         Err(e) => {
             eprintln!("c Error parsing {}: {}", cnf_path, e);
             println!("s UNKNOWN");
-            process::exit(0);
+            process::exit(1);
         }
     };
 
@@ -340,6 +340,10 @@ fn main() {
     // Preprocess and build formula
     use spinsat::formula::Formula;
     let raw_clauses = raw_formula.into_raw_clauses();
+    if raw_clauses.iter().any(Vec::is_empty) {
+        println!("s UNSATISFIABLE");
+        return;
+    }
 
     let (formula, preprocess_result) = if do_preprocess {
         // Preprocessing may use at most a tenth of the time limit.
@@ -373,6 +377,11 @@ fn main() {
             result.stats.bve_eliminations,
             result.stats.failed_literals,
         );
+
+        if result.clauses.iter().any(Vec::is_empty) {
+            println!("s UNSATISFIABLE");
+            return;
+        }
 
         if result.num_vars == 0 {
             // Fully solved by preprocessing
