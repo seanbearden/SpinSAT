@@ -242,6 +242,13 @@
         tr.clickable { cursor: pointer; }
         tr.clickable:hover { background: rgba(88, 166, 255, 0.05); }
         .table-scroll { overflow-x: auto; }
+        /* Wide tables scroll inside their card, not the whole page. */
+        .grid > .card { min-width: 0; }
+        @media (max-width: 768px) {
+            .container { padding: 16px; }
+            .tab-bar { overflow-x: auto; }
+            .tab { white-space: nowrap; }
+        }
     </style>
 </head>
 <body>
