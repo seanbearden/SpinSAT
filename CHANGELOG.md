@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.10](https://github.com/seanbearden/SpinSAT/compare/v0.5.9...v0.5.10) - 2026-12-25
+
+### Fixed
+
+- keep the dashboard inside a phone's screen width
+- make the dashboard load fast and republish it on every release
+- bin/ carries the v0.5.9 release build
+
 ## [0.5.9](https://github.com/seanbearden/SpinSAT/compare/v0.5.8...v0.5.9) - 2026-12-25
 
 ### Added
