@@ -203,13 +203,28 @@ struct PreprocessState {
 
 impl PreprocessState {
     fn new(num_vars: usize, clauses: Vec<Vec<i32>>) -> Self {
-        let clauses = clauses.into_iter().map(Some).collect();
+        // Drop tautologies: they are always true, and neither self-subsuming
+        // resolution nor variable elimination is sound on them.
+        let mut stats = PreprocessStats::default();
+        let clauses = clauses
+            .into_iter()
+            .filter(|lits| {
+                let mut seen = HashSet::with_capacity(lits.len());
+                let tautology = lits.iter().any(|&l| {
+                    seen.insert(l);
+                    seen.contains(&-l)
+                });
+                stats.clauses_eliminated += usize::from(tautology);
+                !tautology
+            })
+            .map(Some)
+            .collect();
         PreprocessState {
             num_vars,
             clauses,
             assigned: HashMap::new(),
             bve_stack: Vec::new(),
-            stats: PreprocessStats::default(),
+            stats,
             deadline: None,
         }
     }
@@ -1411,5 +1426,237 @@ mod tests {
                 // Acceptable — solver might timeout on harder instances
             }
         }
+    }
+
+    // ========================================================================
+    // Brute-force equivalence checks on small formulas (all assignments)
+    // ========================================================================
+    const BRUTE_MAX_VARS: usize = 14;
+
+    /// Every model of the formula, as bit masks (bit i = variable i + 1).
+    fn brute_force_models(num_vars: usize, clauses: &[Vec<i32>]) -> Vec<u32> {
+        assert!(num_vars <= BRUTE_MAX_VARS);
+        let masks: Vec<(u32, u32)> = clauses
+            .iter()
+            .map(|clause| {
+                clause.iter().fold((0, 0), |(pos, neg), &lit| {
+                    let bit = 1u32 << (lit.unsigned_abs() - 1);
+                    if lit > 0 { (pos | bit, neg) } else { (pos, neg | bit) }
+                })
+            })
+            .collect();
+        (0..1u32 << num_vars)
+            .filter(|&a| masks.iter().all(|&(pos, neg)| (a & pos) | (!a & neg) != 0))
+            .collect()
+    }
+
+    /// The six techniques, each alone, and the full pipeline.
+    const PIPELINES: [&str; 7] = [
+        "unit_propagate",
+        "pure_literal_eliminate",
+        "subsumption_eliminate",
+        "self_subsuming_resolve",
+        "bounded_variable_eliminate",
+        "failed_literal_probe",
+        "full",
+    ];
+
+    fn run_pipeline(name: &str, num_vars: usize, clauses: Vec<Vec<i32>>) -> PreprocessResult {
+        if name == "full" {
+            return preprocess(num_vars, clauses);
+        }
+        let mut state = PreprocessState::new(num_vars, clauses);
+        match name {
+            "unit_propagate" => { state.unit_propagate(); }
+            "pure_literal_eliminate" => { state.pure_literal_eliminate(); }
+            "subsumption_eliminate" => state.subsumption_eliminate(),
+            "self_subsuming_resolve" => state.self_subsuming_resolve(),
+            "bounded_variable_eliminate" => state.bounded_variable_eliminate(),
+            "failed_literal_probe" => state.failed_literal_probe(),
+            _ => unreachable!("unknown pipeline {name}"),
+        }
+        state.finalize()
+    }
+
+    /// Ok if `name` keeps satisfiability and every reduced model rebuilds to a
+    /// model of the original. This covers "solved" (no clauses left) and
+    /// "unsatisfiable" (an empty clause left) too.
+    fn check_pipeline(name: &str, num_vars: usize, clauses: &[Vec<i32>]) -> Result<PreprocessStats, String> {
+        let original_sat = !brute_force_models(num_vars, clauses).is_empty();
+        let result = run_pipeline(name, num_vars, clauses.to_vec());
+        let models = brute_force_models(result.num_vars, &result.clauses);
+        let fail = |what: &str| {
+            Err(format!(
+                "{name}: {what}\n vars={num_vars} original={clauses:?}\n reduced={:?} var_map={:?}",
+                result.clauses, result.var_map
+            ))
+        };
+        if original_sat == models.is_empty() {
+            return fail("satisfiability changed");
+        }
+        for &m in &models {
+            let reduced: Vec<bool> = (0..result.num_vars).map(|i| m >> i & 1 == 1).collect();
+            let full = result.reconstruct_assignment(&reduced, num_vars);
+            if !verify_assignment(clauses, &full) {
+                return fail("reconstructed model is wrong");
+            }
+        }
+        Ok(result.stats)
+    }
+
+    fn assert_all_pipelines(num_vars: usize, clauses: &[Vec<i32>]) {
+        for name in PIPELINES {
+            if let Err(e) = check_pipeline(name, num_vars, clauses) {
+                panic!("{e}");
+            }
+        }
+    }
+
+    /// Clause widths 1 to 5 and ratios 1 to 6, with duplicate literals,
+    /// tautologies, repeated clauses and unit clauses mixed in.
+    fn random_formula(seed: u64) -> (usize, Vec<Vec<i32>>) {
+        let mut rng = TestRng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        for _ in 0..8 {
+            rng.next();
+        }
+        let num_vars = 1 + rng.next_range(BRUTE_MAX_VARS as u64) as usize;
+        let num_clauses = num_vars * (1 + rng.next_range(6) as usize);
+        // Some formulas are all wide clauses, so that not every one is
+        // decided by propagating its units.
+        let min_width = 1 + rng.next_range(3);
+        let mut clauses: Vec<Vec<i32>> = Vec::new();
+        while clauses.len() < num_clauses {
+            if !clauses.is_empty() && rng.next_range(12) == 0 {
+                let copy = clauses[rng.next_range(clauses.len() as u64) as usize].clone();
+                clauses.push(copy);
+                continue;
+            }
+            let width = if rng.next_range(40) == 0 {
+                1
+            } else {
+                min_width + rng.next_range(6 - min_width)
+            };
+            let mut clause: Vec<i32> = (0..width)
+                .map(|_| {
+                    let var = 1 + rng.next_range(num_vars as u64) as i32;
+                    if rng.next() & 1 == 0 { var } else { -var }
+                })
+                .collect();
+            match rng.next_range(16) {
+                0 => clause.push(clause[0]),
+                1 => clause.push(-clause[0]),
+                _ => {}
+            }
+            clauses.push(clause);
+        }
+        (num_vars, clauses)
+    }
+
+    #[test]
+    fn test_brute_force_random_formulas() {
+        let mut failures: HashMap<&str, (usize, usize, String)> = HashMap::new();
+        let mut fired = [0usize; 6];
+        let (mut sat, mut unsat) = (0, 0);
+        for seed in 0..3000u64 {
+            let (num_vars, clauses) = random_formula(seed);
+            if brute_force_models(num_vars, &clauses).is_empty() {
+                unsat += 1;
+            } else {
+                sat += 1;
+            }
+            for name in PIPELINES {
+                match check_pipeline(name, num_vars, &clauses) {
+                    Ok(s) => {
+                        let counts = [
+                            s.unit_props, s.pure_literals, s.subsumptions,
+                            s.self_subsumptions, s.bve_eliminations, s.failed_literals,
+                        ];
+                        for (total, n) in fired.iter_mut().zip(counts) {
+                            *total += n;
+                        }
+                    }
+                    Err(e) => {
+                        let size = clauses.iter().map(Vec::len).sum();
+                        let entry = failures.entry(name).or_insert((0, usize::MAX, String::new()));
+                        entry.0 += 1;
+                        if size < entry.1 {
+                            entry.1 = size;
+                            entry.2 = format!("seed={seed} {e}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        // Guard against a vacuous run.
+        assert!(sat >= 500 && unsat >= 500, "sat={sat} unsat={unsat}");
+        assert!(fired.iter().all(|&n| n >= 100), "techniques fired: {fired:?}");
+    }
+
+    #[test]
+    fn test_corner_case_no_clauses() {
+        assert_all_pipelines(0, &[]);
+        assert_all_pipelines(3, &[]);
+        let result = preprocess(3, vec![]);
+        assert_eq!((result.num_vars, result.clauses.len()), (0, 0));
+    }
+
+    #[test]
+    fn test_corner_case_empty_clause() {
+        for clauses in [vec![vec![]], vec![vec![], vec![1, 2]]] {
+            assert_all_pipelines(2, &clauses);
+            assert!(preprocess(2, clauses).clauses.iter().any(Vec::is_empty));
+        }
+    }
+
+    #[test]
+    fn test_corner_case_contradicting_units_keep_empty_clause() {
+        let clauses = vec![vec![1], vec![-1]];
+        assert_all_pipelines(1, &clauses);
+        let result = preprocess(1, clauses);
+        assert_eq!(result.num_vars, 0);
+        assert_eq!(result.clauses, vec![Vec::<i32>::new()]);
+    }
+
+    #[test]
+    fn test_corner_case_unused_variable() {
+        // Variable 2 appears nowhere.
+        assert_all_pipelines(3, &[vec![1, 3], vec![-1, -3]]);
+    }
+
+    #[test]
+    fn test_corner_case_every_variable_eliminated() {
+        // No units and no pure literals: only elimination can finish this.
+        let clauses = vec![vec![1, 2], vec![-1, -2]];
+        assert_all_pipelines(2, &clauses);
+        let result = preprocess(2, clauses);
+        assert_eq!((result.num_vars, result.clauses.len()), (0, 0));
+        assert!(result.stats.bve_eliminations > 0);
+    }
+
+    #[test]
+    fn test_corner_case_same_variable_twice() {
+        assert_all_pipelines(1, &[vec![1, 1]]);
+        assert_all_pipelines(1, &[vec![1, 1], vec![-1, -1]]);
+        assert_all_pipelines(1, &[vec![1, -1]]);
+        assert_all_pipelines(2, &[vec![1, -1, 2], vec![-2]]);
+    }
+
+    /// Self-subsuming resolution against the tautology used to delete the only
+    /// literal of `[1]`, turning a satisfiable formula into an empty clause.
+    #[test]
+    fn test_tautology_does_not_strengthen_clauses() {
+        let clauses = vec![vec![1, -1], vec![1]];
+        check_pipeline("self_subsuming_resolve", 1, &clauses).unwrap();
+        assert_all_pipelines(1, &clauses);
+    }
+
+    /// Variable elimination used to resolve `[1, -1]` with itself into the
+    /// empty clause.
+    #[test]
+    fn test_tautology_is_not_resolved_on() {
+        let clauses = vec![vec![1, -1]];
+        check_pipeline("bounded_variable_eliminate", 1, &clauses).unwrap();
+        assert_all_pipelines(1, &clauses);
     }
 }

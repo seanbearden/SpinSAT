@@ -374,6 +374,14 @@ fn main() {
             result.stats.failed_literals,
         );
 
+        if result.clauses.iter().any(|c| c.is_empty()) {
+            // Unsatisfiable. No model to print, and the solver cannot take an
+            // empty clause.
+            eprintln!("c Preprocessing derived an empty clause");
+            println!("s UNKNOWN");
+            process::exit(0);
+        }
+
         if result.num_vars == 0 {
             // Fully solved by preprocessing
             eprintln!("c Solved by preprocessing alone!");
