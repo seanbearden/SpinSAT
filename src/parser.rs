@@ -22,7 +22,7 @@ pub fn parse_dimacs<P: AsRef<Path>>(path: P) -> Result<Formula, String> {
         if line.is_empty() || line.starts_with('c') {
             continue;
         }
-        if line.starts_with('%') {
+        if line == "%" {
             break;
         }
         let mut tokens = line.split_whitespace().peekable();

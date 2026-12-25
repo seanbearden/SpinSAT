@@ -59,6 +59,11 @@ fn invalid_dimacs_is_rejected_with_a_diagnostic_and_nonzero_exit() {
             "p cnf 2 1\n1 nope 0\n",
             "Invalid literal 'nope' on line 2",
         ),
+        (
+            "not a standalone SATLIB marker",
+            "p cnf 1 1\n1 0\n%garbage\n-1 0\n",
+            "Invalid literal '%garbage' on line 3",
+        ),
         ("missing header", "1 -2 0\n", "No 'p cnf' header"),
         ("empty file", "", "No 'p cnf' header"),
         (
