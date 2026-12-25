@@ -5,7 +5,10 @@ on:
     branches: [main]
     paths:
       - 'docs/dashboard/**'
-  # Allow manual trigger to refresh DB from latest release
+      - 'scripts/build_dashboard_db.py'
+      - '.github/workflows/deploy-pages.yml'
+  # Manual refresh. release-plz.yml also starts this after each release: a
+  # release made with GITHUB_TOKEN does not fire the `release` event below.
   workflow_dispatch:
   # Refresh when a new release is published (new benchmark data)
   release:
@@ -37,12 +40,21 @@ jobs:
         run: |
           # Try each release (newest first) until we find one with benchmarks.db
           for tag in $(gh release list --limit 10 --json tagName --jq '.[].tagName'); do
-            if gh release download "$tag" --pattern 'benchmarks.db' --dir docs/dashboard/ --clobber 2>/dev/null; then
+            if gh release download "$tag" --pattern 'benchmarks.db' --dir "$RUNNER_TEMP" --clobber 2>/dev/null; then
               echo "Downloaded benchmarks.db from release $tag"
               exit 0
             fi
           done
-          echo "No benchmarks.db found in any release — dashboard will show empty state"
+          # Stop here, so the page already online stays up.
+          echo "::error::No benchmarks.db found in the last 10 releases"
+          exit 1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build the small dashboard database
+        run: |
+          python3 scripts/build_dashboard_db.py "$RUNNER_TEMP/benchmarks.db" docs/dashboard/benchmarks.db \
+            --release "$(gh release view --json tagName --jq .tagName)" --commit "$GITHUB_SHA"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
