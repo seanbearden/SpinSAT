@@ -322,7 +322,7 @@ fn main() {
         Err(e) => {
             eprintln!("c Error parsing {}: {}", cnf_path, e);
             println!("s UNKNOWN");
-            process::exit(0);
+            process::exit(1);
         }
     };
 
@@ -340,6 +340,10 @@ fn main() {
     // Preprocess and build formula
     use spinsat::formula::Formula;
     let raw_clauses = raw_formula.into_raw_clauses();
+    if raw_clauses.iter().any(Vec::is_empty) {
+        println!("s UNSATISFIABLE");
+        return;
+    }
 
     let (formula, preprocess_result) = if do_preprocess {
         // Preprocessing may use at most a tenth of the time limit.
@@ -375,8 +379,9 @@ fn main() {
         );
 
         if result.clauses.iter().any(|c| c.is_empty()) {
-            // Unsatisfiable. No model to print, and the solver cannot take an
-            // empty clause.
+            // Unsatisfiable if preprocessing is right. It writes no proof and a
+            // wrong UNSATISFIABLE disqualifies a solver, so say UNKNOWN; only an
+            // empty clause in the input itself is reported as UNSATISFIABLE.
             eprintln!("c Preprocessing derived an empty clause");
             println!("s UNKNOWN");
             process::exit(0);
