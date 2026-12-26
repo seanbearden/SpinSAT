@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.14](https://github.com/seanbearden/SpinSAT/compare/v0.5.13...v0.5.14) - 2026-12-26
+
+### Other
+
+- record the restart-wait checks at N = 2000 and on the fixed solver
+
 ## [0.5.13](https://github.com/seanbearden/SpinSAT/compare/v0.5.12...v0.5.13) - 2026-12-25
 
 ### Fixed
