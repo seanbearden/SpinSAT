@@ -63,3 +63,25 @@ import {
   to = google_monitoring_alert_policy.benchmark_idle
   id = "projects/spinsat/alertPolicies/3354024007832841517"
 }
+
+# avatar.tf: made with gcloud on 2026-12-26
+
+import {
+  to = google_pubsub_subscription.avatar_alerts
+  id = "projects/spinsat/subscriptions/avatar-alerts"
+}
+
+import {
+  to = google_pubsub_subscription_iam_member.avatar_reads_alerts
+  id = "projects/spinsat/subscriptions/avatar-alerts roles/pubsub.subscriber serviceAccount:avatar-mail@internet-avatar.iam.gserviceaccount.com"
+}
+
+import {
+  to = google_project_iam_custom_role.avatar_vm_look
+  id = "projects/spinsat/roles/avatarVmLook"
+}
+
+import {
+  to = google_project_iam_member.avatar_vm_look
+  id = "spinsat projects/spinsat/roles/avatarVmLook serviceAccount:avatar-mail@internet-avatar.iam.gserviceaccount.com"
+}

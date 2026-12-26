@@ -23,6 +23,12 @@ variable "notification_email" {
   type        = string
 }
 
+variable "avatar_service_account" {
+  description = "Service account of the avatar's job that reads the VM alerts (avatar.tf)"
+  type        = string
+  default     = "avatar-mail@internet-avatar.iam.gserviceaccount.com"
+}
+
 # -- Cloud SQL ---------------------------------------------------------------
 
 variable "cloud_sql_tier" {
