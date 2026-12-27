@@ -13,7 +13,7 @@ lake env lean SpinSATProofs/Audit.lean   # prints the axioms of each main theore
 ```
 
 No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Quot.sound]`
-(Lean's standard three) for all 32 main theorems.
+(Lean's standard three) for all 36 main theorems.
 
 ## Model as formalised
 
@@ -45,6 +45,8 @@ No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Q
 | Unsolved | `euler_unsolved_growth`, `flow_unsolved_growth` | while unsolved (at every time some clause has `C ≥ 1/2`), cap not reached, fixed `α`: total memory grows at least as `α (1/2 - Mδ) T` | proved |
 | Unsolved | `no_unsolved_periodic`, `solve_or_cap_time` | if `Mδ < 1/2`: no periodic orbit that never solves and never reaches the cap, and every run solves or reaches the cap `X` within time `M(X - 1)/(α(1/2 - Mδ))`. With `δ = 1/20` this covers only `M < 10` clauses | proved |
 | Unsolved | `euler_periodic_xs_touches_zero` | any `M`: on a periodic orbit of the code's Euler scheme that never reaches the cap, every clause's `x_s` is clamped to 0 at some step of each period | proved |
+| Core | `sum_Cm_ge_of_vertices`, `sum_Cm_ge_of_violations` | `Σ_m C_m` is concave on the box, so its minimum is at a Boolean vertex: if every assignment violates at least `K` clauses of a set `s`, then `Σ_{m∈s} C_m(v) ≥ K` at every `v` in the box | proved |
+| Core | `euler_core_growth`, `core_memory_unbounded` | for any trajectory in the box (whatever moves the voltages) with the code's `x_l` step: if every assignment violates at least `K` clauses of `s` and `|s|δ < K`, the memory of `s` grows at least as `α(K - |s|δ)t`, so it is unbounded on every run. With `δ = 1/20`, `K = 1`: any formula containing an unsatisfiable set of fewer than 20 clauses | proved |
 
 ### The memory identities behind the large-size theory
 
@@ -78,6 +80,18 @@ where the theorem gives no bound. No run settled on a bounded orbit. All 40 uniq
 the large-N runs, this supports the conjecture that a never-solving run always has unbounded memory,
 which at the code's cap would rule out periodic orbits until memory reaches `10⁴ M`. It is a
 conjecture: no counterexample was found and no proof exists.
+
+`Core.lean` proves the conjecture for formulas with a small unsatisfiable core, using only that
+the voltages stay in the box: `Σ C` over a set that every assignment violates `K` times is at least
+`K` everywhere in the box, so that set's memory grows at least as `α(K - |s|δ)t`. On the 12
+unsatisfiable formulas of `unsolved_orbits.jsonl` where this applies to the whole formula, the
+measured growth rate is above the bound in all 12, and the bound is nearly tight on the 8-clause
+complete formula on 3 of 4 variables (bound 3.0, measured 3.003 to 3.26). It says nothing about
+satisfiable formulas (`K = 0`), so for them any proof must use the voltage equations themselves.
+`core_search.py` found no counterexample there either: 54 "gated core" formulas (an unsatisfiable
+2-variable core that only a gate variable `z = true` satisfies, started at `z = -0.99`) and 24
+2-hidden planted formulas at n = 100–300, all at the code's cap, all solved (within 143 and 15,566
+steps).
 
 ### What this changes in the paper's claims
 
