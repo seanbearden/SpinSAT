@@ -8,6 +8,7 @@ import SpinSATProofs.Divergence
 import SpinSATProofs.Periodic
 import SpinSATProofs.Balance
 import SpinSATProofs.Unsolved
+import SpinSATProofs.Core
 
 #print axioms SpinSAT.Cm_mem_Icc
 #print axioms SpinSAT.stop_sound
@@ -41,3 +42,7 @@ import SpinSATProofs.Unsolved
 #print axioms SpinSAT.no_unsolved_periodic
 #print axioms SpinSAT.solve_or_cap_time
 #print axioms SpinSAT.euler_periodic_xs_touches_zero
+#print axioms SpinSAT.sum_Cm_ge_of_vertices
+#print axioms SpinSAT.sum_Cm_ge_of_violations
+#print axioms SpinSAT.euler_core_growth
+#print axioms SpinSAT.core_memory_unbounded
