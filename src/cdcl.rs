@@ -25,6 +25,12 @@ pub enum CdclResult {
 pub struct CdclSolver {
     solver: UniquePtr<ffi::Solver>,
     num_vars: usize,
+    /// Literals assumed for the next `solve()` call. CaDiCaL drops its
+    /// assumptions after every solve, so this is cleared there too.
+    assumptions: Vec<i32>,
+    /// Conflict limit for the next `solve()` call (CaDiCaL resets limits after
+    /// each solve; kept so a retry without assumptions gets the same budget).
+    conflict_limit: Option<i32>,
 }
 
 impl CdclSolver {
@@ -53,7 +59,12 @@ impl CdclSolver {
             ffi::add(&mut solver, 0); // terminate clause
         }
 
-        CdclSolver { solver, num_vars }
+        CdclSolver {
+            solver,
+            num_vars,
+            assumptions: Vec::new(),
+            conflict_limit: None,
+        }
     }
 
     /// Set phase hints from DMM voltage assignment.
@@ -94,6 +105,7 @@ impl CdclSolver {
     /// Set a conflict limit for bounded solving.
     pub fn set_conflict_limit(&mut self, conflicts: i32) {
         ffi::limit(&mut self.solver, "conflicts".to_string(), conflicts);
+        self.conflict_limit = Some(conflicts);
     }
 
     /// Seed CaDiCaL with clause difficulty information from DMM's long-term memory.
@@ -145,12 +157,26 @@ impl CdclSolver {
                     -1
                 };
             ffi::assume(&mut self.solver, lit);
+            self.assumptions.push(lit);
         }
     }
 
     /// Solve the formula. Returns the result.
+    ///
+    /// Assumptions are hints, never constraints on the answer: if CaDiCaL finds
+    /// the formula unsatisfiable *under the assumptions* (some assumed literal is
+    /// in the failed core), the formula is solved again without them, with the
+    /// same conflict budget. Only an unconditional 20 is reported as `Unsat`.
     pub fn solve(&mut self) -> CdclResult {
-        let status = ffi::solve(&mut self.solver);
+        let mut status = ffi::solve(&mut self.solver);
+        let assumed = std::mem::take(&mut self.assumptions);
+        if status == 20 && assumed.iter().any(|&lit| ffi::failed(&mut self.solver, lit)) {
+            if let Some(conflicts) = self.conflict_limit {
+                ffi::limit(&mut self.solver, "conflicts".to_string(), conflicts);
+            }
+            status = ffi::solve(&mut self.solver);
+        }
+        self.conflict_limit = None;
         match status {
             10 => {
                 // SATISFIABLE
@@ -388,6 +414,26 @@ mod tests {
             CdclResult::Sat(a) => assert!(formula.verify(&a)),
             CdclResult::Unsat => panic!("Formula is SAT"),
             CdclResult::Unknown => {} // assumptions may cause Unknown, acceptable
+        }
+    }
+
+    #[test]
+    fn test_unsat_under_assumptions_is_not_unsat() {
+        // Satisfiable formula whose only solution has x1 = TRUE. The DMM's best
+        // assignment says x1 = FALSE, so the frustrated-variable assumption is -1.
+        // CaDiCaL answers 20 (UNSAT under assumptions); that must not be reported
+        // as the formula being UNSAT.
+        let formula = Formula::new(2, vec![vec![1], vec![1, 2]]);
+        let x_l = vec![100.0, 1.0];
+        let assignment = vec![false, false];
+
+        let mut cdcl = CdclSolver::new(&formula);
+        cdcl.assume_frustrated_variables(&formula, &x_l, &assignment, 1);
+
+        match cdcl.solve() {
+            CdclResult::Sat(a) => assert!(formula.verify(&a)),
+            CdclResult::Unsat => panic!("Formula is SAT: UNSAT held only under assumptions"),
+            CdclResult::Unknown => panic!("Expected SAT after retrying without assumptions"),
         }
     }
 

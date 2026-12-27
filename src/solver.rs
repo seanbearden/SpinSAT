@@ -1424,6 +1424,32 @@ mod tests {
     }
 
     #[test]
+    fn test_cdcl_paths_never_report_unsat_from_assumptions() {
+        // SAT formula; the DMM's best assignment (x1 = FALSE) contradicts its
+        // only solution, and clause 0 is the most frustrated, so both CDCL
+        // paths assume -1. Neither may answer UNSAT.
+        let f = Formula::new(2, vec![vec![1], vec![1, 2]]);
+        let x_l = vec![100.0, 1.0];
+
+        let (res, _) = try_cdcl_handoff(&f, &[false, false], Some(&x_l), 100_000, None);
+        match res {
+            Some(SolveResult::Sat(a)) => assert!(f.verify(&a)),
+            other => panic!("handoff: expected SAT, got {:?}", other.map(|r| matches!(r, SolveResult::Unsat))),
+        }
+
+        let config = SolverConfig {
+            timeout_secs: 10.0,
+            cdcl_fallback: true,
+            ..Default::default()
+        };
+        match cdcl_fallback(&f, &[-1.0, -1.0], &x_l, 1, &config, &Instant::now()) {
+            SolveResult::Sat(a) => assert!(f.verify(&a)),
+            SolveResult::Unsat => panic!("fallback: SAT formula reported UNSAT"),
+            SolveResult::Unknown => panic!("fallback: expected SAT"),
+        }
+    }
+
+    #[test]
     fn test_cdcl_fallback_unsat() {
         let mut f = Formula::new(1, vec![vec![1], vec![-1]]);
         let params = Params::default();
