@@ -8,6 +8,7 @@ pub mod route;
 pub mod solver;
 pub mod sparse;
 pub mod sparse_deriv;
+pub mod symmetry;
 #[cfg(feature = "trace")]
 pub mod trace;
 pub mod unsat_signal;
