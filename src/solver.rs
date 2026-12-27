@@ -468,6 +468,15 @@ pub struct CdclFeedback {
     pub voltages: Option<Vec<f64>>,
 }
 
+/// `start + secs`, saturating to a far-off instant for huge or non-finite limits.
+fn deadline_after(start: Instant, secs: f64) -> Instant {
+    let far = start + std::time::Duration::from_secs(100 * 365 * 24 * 3600);
+    std::time::Duration::try_from_secs_f64(secs.max(0.0))
+        .ok()
+        .and_then(|d| start.checked_add(d))
+        .map_or(far, |d| d.min(far))
+}
+
 /// Attempt CaDiCaL handoff with phase hints and clause difficulty from DMM.
 /// Returns (result, feedback):
 /// - result: Some(SolveResult) if CaDiCaL resolves it, None if budget exhausted
@@ -478,10 +487,12 @@ fn try_cdcl_handoff(
     x_l: Option<&[f64]>,
     conflict_budget: i32,
     proof_path: Option<&str>,
+    deadline: Instant,
 ) -> (Option<SolveResult>, CdclFeedback) {
     let mut cdcl = CdclSolver::with_proof(formula, proof_path);
     cdcl.set_phase_from_assignment(best_assignment);
     cdcl.set_conflict_limit(conflict_budget);
+    cdcl.set_deadline(deadline);
 
     // Seed CaDiCaL with frustrated variable assumptions from DMM's x_l
     if let Some(xl) = x_l {
@@ -560,6 +571,7 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
             config.time_already_used_secs.max(0.0),
         ))
         .unwrap_or(now);
+    let deadline = deadline_after(start, config.timeout_secs);
     let mut state = DmmState::new(formula, config.initial_seed, params);
     state.init_short_memory(formula);
     let mut derivs = Derivatives::new(formula.num_vars, formula.num_clauses());
@@ -727,6 +739,7 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
                 Some(&state.x_l),
                 config.cdcl_conflict_budget,
                 config.proof_path.as_deref(),
+                deadline,
             );
 
             if let Some(result) = result {
@@ -825,6 +838,7 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
                     Some(&state.x_l),
                     cdcl_budget,
                     config.proof_path.as_deref(),
+                    deadline,
                 );
 
                 if let Some(result) = result {
@@ -1055,6 +1069,7 @@ fn cdcl_fallback(
     // ~500K conflicts/sec is a rough estimate for CaDiCaL throughput.
     let conflict_limit = (remaining * 500_000.0) as i32;
     cdcl.set_conflict_limit(conflict_limit.max(500_000));
+    cdcl.set_deadline(deadline_after(*start, config.timeout_secs));
 
     eprintln!("c CDCL conflict limit: {}", conflict_limit.max(100_000));
 
@@ -1431,7 +1446,7 @@ mod tests {
         let f = Formula::new(2, vec![vec![1], vec![1, 2]]);
         let x_l = vec![100.0, 1.0];
 
-        let (res, _) = try_cdcl_handoff(&f, &[false, false], Some(&x_l), 100_000, None);
+        let (res, _) = try_cdcl_handoff(&f, &[false, false], Some(&x_l), 100_000, None, Instant::now() + std::time::Duration::from_secs(10));
         match res {
             Some(SolveResult::Sat(a)) => assert!(f.verify(&a)),
             other => panic!("handoff: expected SAT, got {:?}", other.map(|r| matches!(r, SolveResult::Unsat))),
@@ -1612,7 +1627,7 @@ mod tests {
         let f = Formula::new(2, vec![vec![1], vec![1, 2]]);
         let assignment = vec![true, true];
 
-        let (result, feedback) = try_cdcl_handoff(&f, &assignment, None, 10_000, None);
+        let (result, feedback) = try_cdcl_handoff(&f, &assignment, None, 10_000, None, Instant::now() + std::time::Duration::from_secs(10));
 
         // Should be SAT
         assert!(matches!(result, Some(SolveResult::Sat(_))));
@@ -1637,7 +1652,7 @@ mod tests {
         let f = Formula::new(1, vec![vec![1], vec![-1]]);
         let assignment = vec![true];
 
-        let (result, feedback) = try_cdcl_handoff(&f, &assignment, None, 10_000, None);
+        let (result, feedback) = try_cdcl_handoff(&f, &assignment, None, 10_000, None, Instant::now() + std::time::Duration::from_secs(10));
 
         assert!(matches!(result, Some(SolveResult::Unsat)));
         assert!(

@@ -8,6 +8,7 @@
 
 use cadical_sys::bridge::ffi;
 use cxx::UniquePtr;
+use std::time::Instant;
 
 use crate::formula::Formula;
 
@@ -31,6 +32,21 @@ pub struct CdclSolver {
     /// Conflict limit for the next `solve()` call (CaDiCaL resets limits after
     /// each solve; kept so a retry without assumptions gets the same budget).
     conflict_limit: Option<i32>,
+    /// Wall-clock deadline checked by CaDiCaL's terminator callback. Boxed so its
+    /// address stays fixed while the C++ terminator holds a pointer to it.
+    /// Declared after `solver`, so the solver is dropped first.
+    deadline: Box<Option<Instant>>,
+    terminator: Option<UniquePtr<ffi::Terminator>>,
+}
+
+/// CaDiCaL terminator callback: stop once the deadline has passed.
+///
+/// Only ever handed a pointer to the `Option<Instant>` boxed in a live
+/// `CdclSolver` (see `set_deadline`).
+fn deadline_passed(state: *mut u8) -> bool {
+    // SAFETY: see above; the box outlives the solver that calls this.
+    let deadline = unsafe { &*(state as *const Option<Instant>) };
+    deadline.is_some_and(|d| Instant::now() >= d)
 }
 
 impl CdclSolver {
@@ -64,6 +80,8 @@ impl CdclSolver {
             num_vars,
             assumptions: Vec::new(),
             conflict_limit: None,
+            deadline: Box::new(None),
+            terminator: None,
         }
     }
 
@@ -106,6 +124,20 @@ impl CdclSolver {
     pub fn set_conflict_limit(&mut self, conflicts: i32) {
         ffi::limit(&mut self.solver, "conflicts".to_string(), conflicts);
         self.conflict_limit = Some(conflicts);
+    }
+
+    /// Stop solving at `deadline` (wall clock): `solve()` then returns `Unknown`.
+    /// The conflict limit still applies; whichever comes first ends the search.
+    pub fn set_deadline(&mut self, deadline: Instant) {
+        *self.deadline = Some(deadline);
+        if self.terminator.is_none() {
+            let state = (&mut *self.deadline as *mut Option<Instant>).cast::<u8>();
+            // SAFETY: `state` points into a Box owned by `self` that is never
+            // replaced, and the solver holding the terminator is dropped first.
+            let term = unsafe { ffi::new_terminator(state, deadline_passed) };
+            self.terminator = Some(term);
+            ffi::connect_terminator(&mut self.solver, self.terminator.as_mut().unwrap());
+        }
     }
 
     /// Seed CaDiCaL with clause difficulty information from DMM's long-term memory.
@@ -171,6 +203,12 @@ impl CdclSolver {
         let mut status = ffi::solve(&mut self.solver);
         let assumed = std::mem::take(&mut self.assumptions);
         if status == 20 && assumed.iter().any(|&lit| ffi::failed(&mut self.solver, lit)) {
+            // UNSAT only under the assumptions: retry without them if time is
+            // left, otherwise this run proved nothing about the formula.
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                self.conflict_limit = None;
+                return CdclResult::Unknown;
+            }
             if let Some(conflicts) = self.conflict_limit {
                 ffi::limit(&mut self.solver, "conflicts".to_string(), conflicts);
             }
@@ -435,6 +473,47 @@ mod tests {
             CdclResult::Unsat => panic!("Formula is SAT: UNSAT held only under assumptions"),
             CdclResult::Unknown => panic!("Expected SAT after retrying without assumptions"),
         }
+    }
+
+    /// Pigeonhole formula: `holes + 1` pigeons into `holes` holes. UNSAT and
+    /// exponentially hard for resolution, so CaDiCaL cannot finish it quickly.
+    pub(crate) fn pigeonhole(holes: usize) -> Formula {
+        let pigeons = holes + 1;
+        let var = |p: usize, h: usize| (p * holes + h + 1) as i32;
+        let mut clauses = Vec::new();
+        for p in 0..pigeons {
+            clauses.push((0..holes).map(|h| var(p, h)).collect());
+        }
+        for h in 0..holes {
+            for p in 0..pigeons {
+                for q in p + 1..pigeons {
+                    clauses.push(vec![-var(p, h), -var(q, h)]);
+                }
+            }
+        }
+        Formula::new(pigeons * holes, clauses)
+    }
+
+    #[test]
+    fn test_deadline_stops_solve() {
+        let formula = pigeonhole(11);
+        let mut cdcl = CdclSolver::new(&formula);
+        let t0 = Instant::now();
+        cdcl.set_deadline(t0 + std::time::Duration::from_millis(300));
+        let result = cdcl.solve();
+        let took = t0.elapsed().as_secs_f64();
+        assert!(matches!(result, CdclResult::Unknown), "expected Unknown at the deadline");
+        assert!(took < 2.0, "solve ran {took:.2}s past a 0.3s deadline");
+    }
+
+    #[test]
+    fn test_past_deadline_with_failed_assumptions_is_unknown() {
+        // UNSAT under the assumption only; no time left to retry without it.
+        let formula = Formula::new(2, vec![vec![1], vec![1, 2]]);
+        let mut cdcl = CdclSolver::new(&formula);
+        cdcl.assume_frustrated_variables(&formula, &[100.0, 1.0], &[false, false], 1);
+        cdcl.set_deadline(Instant::now());
+        assert!(!matches!(cdcl.solve(), CdclResult::Unsat));
     }
 
     #[test]
