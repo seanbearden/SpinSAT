@@ -9,6 +9,8 @@ import SpinSATProofs.Periodic
 import SpinSATProofs.Balance
 import SpinSATProofs.Unsolved
 import SpinSATProofs.Core
+import SpinSATProofs.WCore
+import SpinSATProofs.Pure
 
 #print axioms SpinSAT.Cm_mem_Icc
 #print axioms SpinSAT.stop_sound
@@ -46,3 +48,9 @@ import SpinSATProofs.Core
 #print axioms SpinSAT.sum_Cm_ge_of_violations
 #print axioms SpinSAT.euler_core_growth
 #print axioms SpinSAT.core_memory_unbounded
+#print axioms SpinSAT.wsum_Cm_ge_of_vertices
+#print axioms SpinSAT.euler_wcore_growth
+#print axioms SpinSAT.push_sign
+#print axioms SpinSAT.push_violated
+#print axioms SpinSAT.pure_no_trap
+#print axioms SpinSAT.pure_unsolved_steps
