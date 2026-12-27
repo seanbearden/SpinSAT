@@ -6,6 +6,7 @@ import SpinSATProofs.Symmetry
 import SpinSATProofs.Basin
 import SpinSATProofs.Divergence
 import SpinSATProofs.Periodic
+import SpinSATProofs.Balance
 
 #print axioms SpinSAT.Cm_mem_Icc
 #print axioms SpinSAT.stop_sound
@@ -25,3 +26,12 @@ import SpinSATProofs.Periodic
 #print axioms SpinSAT.mean_C_xl
 #print axioms SpinSAT.mean_C_xs
 #print axioms SpinSAT.no_periodic_unclamped
+#print axioms SpinSAT.balance
+#print axioms SpinSAT.avg_C_free
+#print axioms SpinSAT.tendsto_avg_C_free
+#print axioms SpinSAT.euler_sum_C_le
+#print axioms SpinSAT.euler_sum_free
+#print axioms SpinSAT.euler_violated_le
+#print axioms SpinSAT.int_C_le
+#print axioms SpinSAT.violated_time_le
+#print axioms SpinSAT.violated_fraction_le

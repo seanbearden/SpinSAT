@@ -6,3 +6,4 @@ import SpinSATProofs.Symmetry
 import SpinSATProofs.Basin
 import SpinSATProofs.Divergence
 import SpinSATProofs.Periodic
+import SpinSATProofs.Balance

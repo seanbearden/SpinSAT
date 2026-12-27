@@ -13,7 +13,7 @@ lake env lean SpinSATProofs/Audit.lean   # prints the axioms of each main theore
 ```
 
 No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Quot.sound]`
-(Lean's standard three) for all 18 main theorems.
+(Lean's standard three) for all 27 main theorems.
 
 ## Model as formalised
 
@@ -40,6 +40,17 @@ No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Q
 | Basin | `orthant_step` | if each clause has a true literal (under assignment `a`) on a variable in `I`, `sgn(a_i) v_i ≥ 1 - 2γ` on `I` and `x_s = 0`, then after one Euler step of any size `x_s` stays 0 and each `sgn(a_i) v_i` (i ∈ I) does not decrease | proved (the invariance half of SM Thm. VII.2) |
 | Divergence | `div_paper`, `div_code`, `div_xs` | `∂/∂v_i` of the rigidity term is `-K/2` (paper) and `-K·C` (code, `p = 2`); `∂ẋ_s/∂x_s = β(C - γ)` | proved |
 | Periodic | `mean_C_xl`, `mean_C_xs`, `no_periodic_unclamped` | on a closed orbit of period `T`, a clause whose `x_l` stays off its bounds has `∫₀ᵀ C = δT`, one whose `x_s` stays off its bounds has `∫₀ᵀ C = γT`; since `δ < γ`, **no periodic orbit lets any clause keep both memories unclamped for a whole period** | proved |
+| Balance | `balance`, `avg_C_free`, `tendsto_avg_C_free`, `int_C_le`, `violated_time_le`, `violated_fraction_le` | projected flow, `ẋ_l = α(C - δ)` off the floor and held at 1 while `C ≤ δ`, cap never reached, fixed `α`: total memory gained `Σ_m (x_l,m(T) - x_l,m(0)) = α Σ_m ∫ A_m`; a clause that stays off its floor has `∫₀ᵀ C = δT + (x_l(T) - x_l(0))/α`, so its time mean of `C` tends to `δ` whenever `x_l(T)/T → 0`; every clause has `∫₀ᵀ C ≤` the same bound; so the time-averaged violated fraction is at most `2δ + 2(mean x_l(T) - mean x_l(0))/(αT)` | proved |
+| Balance | `euler_sum_C_le`, `euler_sum_free`, `euler_violated_le` | the same for SpinSAT's own Euler step `x_l ← max(1, x_l + α dt (C - δ))` with any nonnegative step sizes: `Σ dt C ≤ δ Σ dt + Δx_l/α`, equality with `C - δ` when the floor is never touched, and the step-weighted violated count is at most `2(Mδ Σ dt + Σ_m Δx_l,m/α)` (generalises `violated_budget` to any start) | proved |
+
+### The memory identities behind the large-size theory
+
+The steady-state picture of SpinSAT at large N rests on three identities that were so far only
+checked numerically (to 0.21% in 248 runs). `Balance.lean` proves them exactly, under these
+assumptions: fixed `α` (the per-clause `α_m` clock off), the cap `10⁴ M` never reached (runs reach
+`x_l` of about 6·10³), and `C` read from the state at the start of each step (Euler) or continuous
+(flow). No lower bound on the violated fraction follows from them, and the bound is only useful
+when memory grows sublinearly in time.
 
 ### What this changes in the paper's claims
 
