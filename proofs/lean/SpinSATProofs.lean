@@ -7,3 +7,4 @@ import SpinSATProofs.Basin
 import SpinSATProofs.Divergence
 import SpinSATProofs.Periodic
 import SpinSATProofs.Balance
+import SpinSATProofs.Unsolved
