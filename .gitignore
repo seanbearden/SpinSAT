@@ -30,3 +30,8 @@ terraform/optuna/.terraform/
 terraform/optuna/.terraform.lock.hcl
 terraform/optuna/terraform.tfstate*
 terraform/optuna/terraform.tfvars
+
+# Portfolio build products (scripts/build_hybrid.sh)
+bin/kissat
+bin/spinsat
+bin/spinsat-hybrid
