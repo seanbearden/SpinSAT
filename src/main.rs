@@ -88,6 +88,7 @@ fn main() {
     let mut use_sparse_engine = false;
     let mut enable_ser = false;
     let mut cli_beta: Option<f64> = None;
+    let mut cli_dt_min: Option<f64> = None;
     let mut cli_gamma: Option<f64> = None;
     let mut cli_delta: Option<f64> = None;
     let mut cli_epsilon: Option<f64> = None;
@@ -196,6 +197,13 @@ fn main() {
                 i += 1;
                 cli_beta = args.get(i).and_then(|s| s.parse().ok());
             }
+            "--dt-min" => {
+                i += 1;
+                cli_dt_min = args
+                    .get(i)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0);
+            }
             "--gamma" => {
                 i += 1;
                 cli_gamma = args.get(i).and_then(|s| s.parse().ok());
@@ -280,6 +288,7 @@ fn main() {
                 eprintln!("      --xl-decay <v>      x_l decay factor for warm restarts (default: 0.5)");
                 eprintln!("      --no-restart       Disable restarts (single continuous integration run; overrides --stagnation-patience)");
                 eprintln!("      --beta <val>       Short-term memory growth rate (default: 20)");
+                eprintln!("      --dt-min <val>     Smallest adaptive time step (default: 2^-7 = 0.0078125)");
                 eprintln!("      --gamma <val>      Short-term memory threshold (default: 0.25)");
                 eprintln!("      --delta <val>      Long-term memory threshold (default: 0.05)");
                 eprintln!("      --epsilon <val>    Trapping rate (default: 1e-3)");
@@ -408,6 +417,7 @@ fn main() {
     // Set parameters
     let mut params = Params::default();
     if let Some(v) = cli_beta { params.beta = v; }
+    if let Some(v) = cli_dt_min { params.dt_min = v.min(params.dt_max); }
     if let Some(v) = cli_gamma { params.gamma = v; }
     if let Some(v) = cli_delta { params.delta = v; }
     if let Some(v) = cli_epsilon { params.epsilon = v; }
@@ -429,8 +439,8 @@ fn main() {
         strategy, restart_mode, params.zeta, seed
     );
     eprintln!(
-        "c ODE params: beta={}, gamma={}, delta={}, epsilon={:.0e}",
-        params.beta, params.gamma, params.delta, params.epsilon
+        "c ODE params: beta={}, gamma={}, delta={}, epsilon={:.0e}, dt_min={:e}",
+        params.beta, params.gamma, params.delta, params.epsilon, params.dt_min
     );
     eprintln!(
         "c Alpha params: initial={}, up_mult={}, down_mult={}, interval={}",
