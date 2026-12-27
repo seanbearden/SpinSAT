@@ -13,7 +13,7 @@ lake env lean SpinSATProofs/Audit.lean   # prints the axioms of each main theore
 ```
 
 No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Quot.sound]`
-(Lean's standard three) for all 15 main theorems.
+(Lean's standard three) for all 18 main theorems.
 
 ## Model as formalised
 
@@ -39,6 +39,7 @@ No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Q
 | Symmetry | `flow_scale` | the same symmetry for the unprojected ODE with `t → t/λ` | proved |
 | Basin | `orthant_step` | if each clause has a true literal (under assignment `a`) on a variable in `I`, `sgn(a_i) v_i ≥ 1 - 2γ` on `I` and `x_s = 0`, then after one Euler step of any size `x_s` stays 0 and each `sgn(a_i) v_i` (i ∈ I) does not decrease | proved (the invariance half of SM Thm. VII.2) |
 | Divergence | `div_paper`, `div_code`, `div_xs` | `∂/∂v_i` of the rigidity term is `-K/2` (paper) and `-K·C` (code, `p = 2`); `∂ẋ_s/∂x_s = β(C - γ)` | proved |
+| Periodic | `mean_C_xl`, `mean_C_xs`, `no_periodic_unclamped` | on a closed orbit of period `T`, a clause whose `x_l` stays off its bounds has `∫₀ᵀ C = δT`, one whose `x_s` stays off its bounds has `∫₀ᵀ C = γT`; since `δ < γ`, **no periodic orbit lets any clause keep both memories unclamped for a whole period** | proved |
 
 ### What this changes in the paper's claims
 
@@ -52,11 +53,19 @@ No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Q
 3. **Convergence rate near a solution.** With `x_s = 0` the paper's rigidity gives exponential decay
    of `C` (rate `b/2`); the code's `C²` rigidity gives only `~1/t` (follows from `div_code`, written
    out, not machine-checked).
-4. **No periodic orbits (SM Thms. IX.3/IX.4).** The SM arguments are genericity arguments, not
-   proofs, and the full phase-space divergence `Σ_m [β(C_m - γ) - K_m/2]` can be positive
-   (e.g. `x_s = 1`). A numerical search found no periodic orbit (no in-region equilibrium with a purely
-   imaginary pair among 20,000 sampled linear regions of the gradient field). The claim is neither
-   proved nor refuted here.
+4. **No periodic orbits (SM Sec. IX, Thms. IX.3/IX.4): false for the capped system.** The SM
+   arguments are genericity arguments on a simplified, uncapped flow, while SM Eq. 17 allows any
+   cap `x_max > 1`. A full-system simulation (`../numerics/periodic_orbits.py`; 400 planted
+   satisfiable formulas, n = 3 to 10, projected Euler) finds stable limit cycles in the voltages at
+   small caps: with the code's `C²` rigidity at `x_max = 2` (period 7.8 at dt 0.005 and 7.65 at
+   dt 0.0025 on a 6-variable, 37-clause formula), with the paper's rigidity at `x_max = 5`.
+   In the 6-variable cycle every clause has a memory clamp active, as `no_periodic_unclamped`
+   requires (all 37 `x_l` sit at the cap). The script's scan of the formulas that do not settle
+   (16 with `C²` at `x_max = 2`, 23 with the paper's rigidity at `x_max = 5`): no `C²` run
+   cycles at `x_max ≥ 5`, and all solve there; with the paper's rigidity one still cycles at
+   `x_max = 10`, and all solve at `x_max ≥ 30`. At the code's
+   cap (`10^4 M`) and uncapped, all 400 solved (dt 0.02, 3,000 time units). Numerical evidence, not a proof: the cycles are
+   not certified, and nothing here rules out cycles at large caps on larger formulas.
 5. **SM Lemma VII.1, second half** is false as stated: one clause `(y1)` with `v1 = 0.9` has
    `C = 0.05 ≤ γ` but `v` is not on the solution face (by hand, not in Lean).
 
