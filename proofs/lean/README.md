@@ -84,7 +84,20 @@ No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Q
    both rigidities. Caps 3 and 10 fail more often as n grows (0 of 8 solved at n = 800 with
    `x_max = 3`). Those failures are spurious fixed points with violated clauses (18), regular
    cycles (9) and wandering (59). So small caps break the dynamics. At the code's cap, nothing
-   here shows a cycle or a stall. The harder families (barthel, qhid, N ≥ 1000) are untested.
+   here shows a cycle or a stall.
+
+   **Harder families at the code's cap (`../numerics/hard_families.py`).** Barthel planting
+   (ratio 4.3, p0 = 0.08) and q-hidden-style planting (ratio 5.5, q = 0.34, the competition files'
+   implied value), n = 1000 (16 each) and n = 2000 (6 each), cap 10⁴ M, `C²` rigidity, adaptive
+   step, 1M steps, no restarts. 4 of 44 solved (3 Barthel, 1 q-hidden, all at n = 1000). All 40
+   unsolved runs were wandering. None was periodic or fixed. Between 0.6% and 3.1% of clauses were
+   still violated at the end. The largest `x_l` reached 5,864, far below the cap (4.3·10⁷ to
+   1.1·10⁸), so the cap mechanism behind the small cycles never engages here. What stops SpinSAT
+   on these families is the wandering steady state, not cycles or spurious equilibria.
+   An interval-arithmetic proof of the 6-variable cycle was judged out of reach for now. The
+   cycle is a hybrid orbit in 31 free dimensions, with 58 changes of the minimizing literal and
+   20 free `x_s` touching a bound in each period. A proof would need validated integration
+   through every switch and sliding segment.
 5. **SM Lemma VII.1, second half** is false as stated: one clause `(y1)` with `v1 = 0.9` has
    `C = 0.05 ≤ γ` but `v` is not on the solution face (by hand, not in Lean).
 
