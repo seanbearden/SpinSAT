@@ -24,6 +24,9 @@
 //!   --spinsat-args <s>    Extra arguments for SpinSAT, space separated
 //!   --kissat-args <s>     Extra arguments for Kissat, space separated
 //!   -t <secs>             SpinSAT's own time limit (default 5000)
+//!   --spinsat-cap <secs>  Stop SpinSAT after this much of its own CPU time, then Kissat
+//!                         runs alone (default: no cap). Bounds the lane's cost on
+//!                         unsatisfiable formulas.
 //!   --route-only          Print the router's decision and exit
 
 use std::env;
@@ -45,6 +48,7 @@ struct Opts {
     spinsat_args: Vec<String>,
     kissat_args: Vec<String>,
     timeout: u64,
+    cap: Option<Duration>,
     route_only: bool,
     cnf: String,
     proof: Option<String>,
@@ -66,6 +70,7 @@ fn parse_args() -> Result<Opts, String> {
         spinsat_args: Vec::new(),
         kissat_args: Vec::new(),
         timeout: 5000,
+        cap: None,
         route_only: false,
         cnf: String::new(),
         proof: None,
@@ -112,11 +117,16 @@ fn parse_args() -> Result<Opts, String> {
                 o.timeout = val(i)?.parse().map_err(|_| "bad -t")?;
                 i += 1;
             }
+            "--spinsat-cap" => {
+                let secs: f64 = val(i)?.parse().map_err(|_| "bad --spinsat-cap")?;
+                o.cap = Some(Duration::from_secs_f64(secs.max(0.0)));
+                i += 1;
+            }
             "--route-only" => o.route_only = true,
             "-h" | "--help" => {
                 return Err(
                     "usage: spinsat-hybrid [--kissat P] [--spinsat P] [--quantum-ms N] \
-                     [--spinsat-share F] [--spinsat-args S] [--kissat-args S] [-t SECS] \
+                     [--spinsat-share F] [--spinsat-cap SECS] [--spinsat-args S] [--kissat-args S] [-t SECS] \
                      [--route-only] <instance.cnf> [proof-file]"
                         .into(),
                 )
@@ -245,6 +255,7 @@ fn portfolio(o: &Opts, r: &Route) -> i32 {
     let mut spinsat_turn = spin.is_some();
     let mut s_out = s_out;
     let poll = Duration::from_millis(5);
+    let mut spin_used = Duration::ZERO;
 
     loop {
         // Start this turn's solver; the other one is stopped.
@@ -301,8 +312,17 @@ fn portfolio(o: &Opts, r: &Route) -> i32 {
         }
         // Turn over: stop the solver that ran, hand over.
         if running_spin {
-            if let Some(s) = spin.as_ref() {
+            if let Some(s) = spin.as_mut() {
                 signal(s, libc::SIGSTOP);
+                spin_used += turn_start.elapsed();
+                if o.cap.is_some_and(|c| spin_used >= c) {
+                    println!("c hybrid: spinsat used its cap; kissat alone");
+                    signal(s, libc::SIGKILL);
+                    signal(s, libc::SIGCONT);
+                    let _ = s.wait();
+                    spin = None;
+                    s_out = None;
+                }
             }
         } else {
             signal(&kissat, libc::SIGSTOP);

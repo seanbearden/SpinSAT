@@ -41,8 +41,22 @@ bin/spinsat-hybrid --route-only instance.cnf   # print the router's decision onl
 
 `run.sh` is unchanged (SpinSAT alone, Experimental track).
 
-## Measurements
+## Measurements (2026-12-27)
 
-See the pull request that added this file for the test plan, the results and
-their limits. Raw rows and the plan fixed before any run are kept in the
-project's shared folder (`sat-competition/portfolio-2026-12-27/`).
+Cloud container, Xeon @ 2.1 GHz, 4 jobs on 4 cores; Kissat 100 s, SpinSAT its
+50 s half. Hybrid times simulated from solo runs and checked on 32 formulas
+with the real program (solved status 32/32 agree, all 8 Kissat proofs verified
+by drat-trim).
+
+| set | n | PAR-2 Kissat | PAR-2 portfolio | difference [95% CI] |
+|---|---|---|---|---|
+| 2026 Main (router fires on 0 of 400) | 400 | - | same as Kissat | 0 |
+| 2017/18 random track, planted | 285 | 10.35 | 2.78 | -7.6 [-11.9, -3.9] |
+| 2017/18 random track, uniform | 171 | 199.4 | 200.0 | +0.6 [0, 1.9] |
+| fresh planted 3-SAT, N 500-1000 | 48 | 145.7 | 79.3 | -66.4 [-91.8, -40.8] |
+| random 3-SAT, unsatisfiable | 48 | 20.7 | 56.2 | +35.5 [21.7, 50.7] |
+
+The last row is the lane's price. `--spinsat-cap <secs>` bounds it
+(exploratory: a 25 s cap kept most of the gain and cut the cost to about 13 s);
+the default is still no cap until a test fixed in advance says otherwise.
+These are 100 s runs, not 5000 s on competition hardware.
