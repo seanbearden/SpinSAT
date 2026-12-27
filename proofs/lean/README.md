@@ -1,0 +1,64 @@
+# Machine-checked math behind SpinSAT
+
+Lean 4 (v4.37.0) proofs, on Mathlib `v4.37.0` (commit `b19a33db3379b26e9dd8e640ee93c4f0548fca0a`),
+of statements about the digital memcomputing dynamics in Bearden, Pei & Di Ventra,
+*Sci. Rep.* 10, 19741 (2020) ("the paper", "SM" = its supplement) and in `src/dmm.rs` /
+`src/integrator.rs`.
+
+```bash
+cd proofs/lean
+lake exe cache get      # prebuilt Mathlib
+lake build              # builds every file
+lake env lean SpinSATProofs/Audit.lean   # prints the axioms of each main theorem
+```
+
+No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Quot.sound]`
+(Lean's standard three) for all 15 main theorems.
+
+## Model as formalised
+
+- Literal value `(1 - q v_i)/2`; `C_m = min` over the clause's literals (an empty clause gives 1,
+  as the code's fold does).
+- Voltage field `v̇_i = Σ_m x_l x_s G_{i,m} + (b + ζ x_l)(1 - x_s) R_{i,m}` with the bare constant
+  `b` (the paper's "1") kept as a parameter, and rigidity `R = q · C^p` on the holding literal:
+  `p = 1` is the paper's Eq. 6 / SM Eq. 17, `p = 2` is the code's default (`rigidity_linear = false`).
+- `ẋ_s = β(x_s + ε)(C - γ)`, `ẋ_l = α(C - δ)`, with `0 < δ < γ < 1/2`.
+- The box is kept by projection (continuous time) or by clamping (Euler, as the code does).
+
+## Results
+
+| File | Theorem | Statement | Status |
+|---|---|---|---|
+| Basic | `Cm_mem_Icc` | `C_m ∈ [0,1]` whenever `v ∈ [-1,1]^n` | proved |
+| Basic | `stop_sound` | if every `C_m < 1/2` then thresholding `v` satisfies every clause (no box needed) | proved |
+| FixedPoints | `fixed_uncapped_iff` | without the `x_l` cap, for `p ≥ 1` and any gradient term: a point of the box is a fixed point of the projected flow **iff** every `C_m = 0`, `x_s = 0`, `x_l = 1` | proved |
+| Capped | `capped_spurious_fixed_point` | **with** the cap `x_l ≤ X` (the code's `10^4 M`), the satisfiable formula `(y1∨y2∨y3)∧(¬y1∨¬y2∨¬y3)` has the fixed point `v = 0, x_s = 1, x_l = X` with every `C_m = 1/2`, for all parameters, both rigidity forms, any `X ≥ 1` | **counterexample** to "the only equilibria are solutions" (SM Sec. VI) once the cap is included |
+| Capped | `uncapped_voltages_frozen` | without the cap, the same formula from `v = 0, x_s = 1`, equal `x_l`: voltage and `x_s` fields vanish while `x_l` grows linearly, so the voltages never move and the instance is never solved | **exception** to SM Prop. XI.1 (a measure-zero set of starts) |
+| Memory | `violated_budget` | clamped-Euler `x_l` (start 1, fixed `α`, no cap): `Σ_k dt_k · #{m : C_m ≥ 1/2} ≤ 2δ M T + (2/α) Σ_m (x_l,m(K) - 1)` | proved |
+| Symmetry | `step_scale`, `iterate_scale`, `voltages_identical` | one Euler step of the code's scheme (linear `x_s` update, clamps, adaptive `dt = clamp(1/max|v̇|)`) commutes with `α→λ²α, β→λβ, b→λb, x_l→λx_l` (floor and cap scaled), `dt` bounds `/λ`; so voltages and `x_s` agree at every step and step counts are identical | proved |
+| Symmetry | `flow_scale` | the same symmetry for the unprojected ODE with `t → t/λ` | proved |
+| Basin | `orthant_step` | if each clause has a true literal (under assignment `a`) on a variable in `I`, `sgn(a_i) v_i ≥ 1 - 2γ` on `I` and `x_s = 0`, then after one Euler step of any size `x_s` stays 0 and each `sgn(a_i) v_i` (i ∈ I) does not decrease | proved (the invariance half of SM Thm. VII.2) |
+| Divergence | `div_paper`, `div_code`, `div_xs` | `∂/∂v_i` of the rigidity term is `-K/2` (paper) and `-K·C` (code, `p = 2`); `∂ẋ_s/∂x_s = β(C - γ)` | proved |
+
+### What this changes in the paper's claims
+
+1. **Fixed points.** The equivalence "fixed point ⇔ solution" holds for the uncapped flow (proved
+   above, both rigidity forms). The capped system that the code runs has spurious fixed points at
+   non-solutions, so the claim needs "without the cap" or an argument that they are unstable.
+2. **Scaling.** The exact symmetry needs the bare constant `b` and the `x_l` floor and cap to scale
+   with `λ`. Holding `b = 1` fixed breaks it, which is the "bare hold `1/β`" seen in the scaling runs.
+   The per-clause `α_m` clock (interval, floor `α_m ≥ 1`, reset values) is outside the theorem and
+   would need scaling too.
+3. **Convergence rate near a solution.** With `x_s = 0` the paper's rigidity gives exponential decay
+   of `C` (rate `b/2`); the code's `C²` rigidity gives only `~1/t` (follows from `div_code`, written
+   out, not machine-checked).
+4. **No periodic orbits (SM Thms. IX.3/IX.4).** The SM arguments are genericity arguments, not
+   proofs, and the full phase-space divergence `Σ_m [β(C_m - γ) - K_m/2]` can be positive
+   (e.g. `x_s = 1`). A numerical search found no periodic orbit (no in-region equilibrium with a purely
+   imaginary pair among 20,000 sampled linear regions of the gradient field). The claim is neither
+   proved nor refuted here.
+5. **SM Lemma VII.1, second half** is false as stated: one clause `(y1)` with `v1 = 0.9` has
+   `C = 0.05 ≤ γ` but `v` is not on the solution face (by hand, not in Lean).
+
+Not covered: the Euler `x_s` update's exponential variant used by the non-Euler methods, floating
+point (a power-of-two `λ` should make the symmetry exact in floats too; unproved), and the `α_m` clock.
