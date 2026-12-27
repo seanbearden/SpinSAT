@@ -13,7 +13,7 @@ lake env lean SpinSATProofs/Audit.lean   # prints the axioms of each main theore
 ```
 
 No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Quot.sound]`
-(Lean's standard three) for all 27 main theorems.
+(Lean's standard three) for all 32 main theorems.
 
 ## Model as formalised
 
@@ -42,6 +42,9 @@ No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Q
 | Periodic | `mean_C_xl`, `mean_C_xs`, `no_periodic_unclamped` | on a closed orbit of period `T`, a clause whose `x_l` stays off its bounds has `∫₀ᵀ C = δT`, one whose `x_s` stays off its bounds has `∫₀ᵀ C = γT`; since `δ < γ`, **no periodic orbit lets any clause keep both memories unclamped for a whole period** | proved |
 | Balance | `balance`, `avg_C_free`, `tendsto_avg_C_free`, `int_C_le`, `violated_time_le`, `violated_fraction_le` | projected flow, `ẋ_l = α(C - δ)` off the floor and held at 1 while `C ≤ δ`, cap never reached, fixed `α`: total memory gained `Σ_m (x_l,m(T) - x_l,m(0)) = α Σ_m ∫ A_m`; a clause that stays off its floor has `∫₀ᵀ C = δT + (x_l(T) - x_l(0))/α`, so its time mean of `C` tends to `δ` whenever `x_l(T)/T → 0`; every clause has `∫₀ᵀ C ≤` the same bound; so the time-averaged violated fraction is at most `2δ + 2(mean x_l(T) - mean x_l(0))/(αT)` | proved |
 | Balance | `euler_sum_C_le`, `euler_sum_free`, `euler_violated_le` | the same for SpinSAT's own Euler step `x_l ← max(1, x_l + α dt (C - δ))` with any nonnegative step sizes: `Σ dt C ≤ δ Σ dt + Δx_l/α`, equality with `C - δ` when the floor is never touched, and the step-weighted violated count is at most `2(Mδ Σ dt + Σ_m Δx_l,m/α)` (generalises `violated_budget` to any start) | proved |
+| Unsolved | `euler_unsolved_growth`, `flow_unsolved_growth` | while unsolved (at every time some clause has `C ≥ 1/2`), cap not reached, fixed `α`: total memory grows at least as `α (1/2 - Mδ) T` | proved |
+| Unsolved | `no_unsolved_periodic`, `solve_or_cap_time` | if `Mδ < 1/2`: no periodic orbit that never solves and never reaches the cap, and every run solves or reaches the cap `X` within time `M(X - 1)/(α(1/2 - Mδ))`. With `δ = 1/20` this covers only `M < 10` clauses | proved |
+| Unsolved | `euler_periodic_xs_touches_zero` | any `M`: on a periodic orbit of the code's Euler scheme that never reaches the cap, every clause's `x_s` is clamped to 0 at some step of each period | proved |
 
 ### The memory identities behind the large-size theory
 
@@ -51,6 +54,30 @@ assumptions: fixed `α` (the per-clause `α_m` clock off), the cap `10⁴ M` nev
 `x_l` of about 6·10³), and `C` read from the state at the start of each step (Euler) or continuous
 (flow). No lower bound on the violated fraction follows from them, and the bound is only useful
 when memory grows sublinearly in time.
+
+### Periodic and never-solving orbits between small caps and the code's cap
+
+The paper's supplement (Sec. IX) and Traversa & Di Ventra (arXiv:1512.05064, Sec. VI-H) argue that
+periodic orbits cannot coexist with solutions; the latter says itself that it gives "arguments"
+(a statistical, physical one), not a proof. At small caps the claim is false (`certify_cycle.py`).
+`Unsolved.lean` proves what memory balance gives below the cap:
+
+- With `Mδ < 1/2`, no periodic orbit avoids both the solution and the cap, and the time to solve or
+  reach the cap is bounded. This is sharp for this argument: with `Mδ ≥ 1/2`, balance alone allows an
+  orbit on which one clause at a time sits at `C = 1/2`, each clause's mean `C` is `1/(2M) ≤ δ`, and
+  no memory grows. Ruling that out needs the voltage equations, which no proof here uses.
+- For any `M`, on such an orbit every clause's mean `C` is at most `δ` (so its violated time is at
+  most `2δ`) and every clause's `x_s` drops to 0 in each period.
+
+Numerically (`proofs/numerics/unsolved_orbits.py`, `unsolved_orbits.jsonl`, 10⁷ steps a run, the
+code's adaptive Euler step, no cap in effect): on 72 unsatisfiable formulas, n = 4–12 and M = 8–120,
+none of which can be solved, total memory grows linearly in every run (rate 2.9 to 70 per unit time,
+the last quarter's rate 0.83 to 1.42 times the second quarter's), including the 68 with `Mδ ≥ 1/2`
+where the theorem gives no bound. No run settled on a bounded orbit. All 40 unique-solution formulas
+(n = 8–16, ratio 5) solved within 428 steps. Together with the sublinear but unbounded memory of
+the large-N runs, this supports the conjecture that a never-solving run always has unbounded memory,
+which at the code's cap would rule out periodic orbits until memory reaches `10⁴ M`. It is a
+conjecture: no counterexample was found and no proof exists.
 
 ### What this changes in the paper's claims
 
