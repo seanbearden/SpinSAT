@@ -65,7 +65,26 @@ No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Q
    cycles at `x_max ≥ 5`, and all solve there; with the paper's rigidity one still cycles at
    `x_max = 10`, and all solve at `x_max ≥ 30`. At the code's
    cap (`10^4 M`) and uncapped, all 400 solved (dt 0.02, 3,000 time units). Numerical evidence, not a proof: the cycles are
-   not certified, and nothing here rules out cycles at large caps on larger formulas.
+   not proved to exist, and nothing here rules out cycles at large caps on larger formulas.
+
+   **Follow-up (`../numerics/certify_cycle.py`, `../numerics/large_caps.py`).** Newton shooting on
+   the 6-variable cycle (return map through `v_0 = s`, crossed twice a period) converges at every
+   step size tried: period 7.594, 7.586, 7.583, 7.581 at dt 4e-4, 2e-4, 1e-4, 5e-5 (O(dt)), with
+   residual below 5e-5 in every case and 1e-14 at dt 4e-4. All `x_l` stay pinned at the cap with
+   margin `min C − δ = 0.011`, 11 `x_s` stay at 0 (`C − γ ≤ −0.078`) and one stays at 1
+   (`C − γ ≥ 0.28`). The other multipliers are at most 0.17 in size, apart from three equal to 1.
+   Those three come from an exact invariant: clauses that share the same `C(t)` keep the ratio
+   `(x_s + ε)/(x_s' + ε)` fixed while unclamped, so the cycle sits in a family of cycles and is
+   attracting across the family. This is a numerical verification, not an interval-arithmetic
+   proof. Two limits matter for the solver. First, under SpinSAT's own adaptive step,
+   `dt = clip(1/max|v̇|, 2⁻⁷, 2¹⁰)`, all 8 small cycling formulas solve at `x_max = 2`: the cycles
+   belong to the flow, and the coarse adaptive Euler step does not follow them. Second, on
+   2-hidden planted 3-SAT at ratio 4.3 with that step (8 formulas per cell, 500k steps, no
+   restarts), caps 100, 10³ and the code's 10⁴ M solve 240 of 240 runs at n = 50 to 800, with
+   both rigidities. Caps 3 and 10 fail more often as n grows (0 of 8 solved at n = 800 with
+   `x_max = 3`). Those failures are spurious fixed points with violated clauses (18), regular
+   cycles (9) and wandering (59). So small caps break the dynamics. At the code's cap, nothing
+   here shows a cycle or a stall. The harder families (barthel, qhid, N ≥ 1000) are untested.
 5. **SM Lemma VII.1, second half** is false as stated: one clause `(y1)` with `v1 = 0.9` has
    `C = 0.05 ≤ γ` but `v` is not on the solution face (by hand, not in Lean).
 
