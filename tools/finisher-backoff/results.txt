@@ -1,0 +1,6 @@
+800 rows, 585 models, 0 wrong
+C1000d: pairs 150, solved current 108 back-off 107 (gained 0, lost 1); PAR-2 20.87 -> 21.27 s; PR 1.019 [0.991, 1.058]; D -0.007 [-0.020, +0.000]; UNDECIDED; finisher share of wall 20% -> 8%; mean steps 360937 -> 432364
+C1000f: pairs 150, solved current 124 back-off 126 (gained 4, lost 2); PAR-2 14.69 -> 14.08 s; PR 0.959 [0.875, 1.052]; D +0.013 [-0.013, +0.040]; UNDECIDED; finisher share of wall 29% -> 13%; mean steps 610180 -> 725487
+C1600f: pairs 100, solved current 61 back-off 59 (gained 0, lost 2); PAR-2 54.85 -> 57.06 s; PR 1.040 [1.006, 1.084]; D -0.020 [-0.040, +0.000]; WORSE; finisher share of wall 6% -> 5%; mean steps 1614790 -> 1655685
+Overall: NOT SHOWN
+Pooled over the arms (100 formulas): PR 1.018 [0.989, 1.053]
