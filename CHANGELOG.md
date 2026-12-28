@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.19](https://github.com/seanbearden/SpinSAT/compare/v0.5.18...v0.5.19) - 2026-12-28
+
+### Added
+
+- MaxSAT mode (--maxsat) that runs the dynamics as an anytime optimizer
+
+### Other
+
+- merge main (0.5.18) into the MaxSAT branch
+- MaxSAT test write-up, harness and run records
+- merge main into the MaxSAT branch
+
 ## [0.5.18](https://github.com/seanbearden/SpinSAT/compare/v0.5.17...v0.5.18) - 2026-12-28
 
 ### Added
