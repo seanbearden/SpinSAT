@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.21](https://github.com/seanbearden/SpinSAT/compare/v0.5.20...v0.5.21) - 2026-12-28
+
+### Added
+
+- AVX2 version of the fast kernel, same bits as the other two
+
+### Other
+
+- preprocess 25 to 300 times faster, returning the same formula
+- make the finisher's local search 1.4x faster with the same results, and report its cost
+
 ## [0.5.20](https://github.com/seanbearden/SpinSAT/compare/v0.5.19...v0.5.20) - 2026-12-28
 
 ### Added
