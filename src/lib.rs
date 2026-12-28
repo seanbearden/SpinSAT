@@ -1,3 +1,4 @@
+pub mod aligned;
 pub mod cdcl;
 pub mod dmm;
 pub mod fast;

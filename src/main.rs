@@ -1,13 +1,14 @@
 use std::env;
 use std::process;
 
+use spinsat::aligned::CacheAligned;
 use spinsat::dmm::Params;
 use spinsat::parser;
 use spinsat::preprocess;
 use spinsat::integrator::Method;
 use spinsat::solver::{solve, RestartMode, SolveResult, SolverConfig, Strategy};
 
-/// Allocator that turns a failed allocation into a clean `s UNKNOWN` exit.
+/// `CacheAligned`, with a failed allocation turned into a clean `s UNKNOWN` exit.
 ///
 /// Rust's default is to abort (SIGABRT) when memory runs out, which a
 /// benchmark harness records as a crash. Running out of memory on a huge
@@ -40,28 +41,28 @@ fn exit_on_oom(size: usize) -> ! {
 
 unsafe impl std::alloc::GlobalAlloc for ExitOnOom {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        let p = unsafe { std::alloc::System.alloc(layout) };
+        let p = unsafe { CacheAligned.alloc(layout) };
         if p.is_null() {
             exit_on_oom(layout.size());
         }
         p
     }
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let p = unsafe { CacheAligned.alloc_zeroed(layout) };
         if p.is_null() {
             exit_on_oom(layout.size());
         }
         p
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        let p = unsafe { std::alloc::System.realloc(ptr, layout, new_size) };
+        let p = unsafe { CacheAligned.realloc(ptr, layout, new_size) };
         if p.is_null() {
             exit_on_oom(new_size);
         }
         p
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        unsafe { std::alloc::System.dealloc(ptr, layout) }
+        unsafe { CacheAligned.dealloc(ptr, layout) }
     }
 }
 
@@ -682,24 +683,26 @@ fn main() {
         // among millions of short ones used to inflate this estimate from
         // under 1 GB to 99 GB. The kernel's buffer for sums by variable is
         // used only below 32,768 literals (under 1 MB) and is not counted;
-        // nor are its two bits per clause that mark blocks of clauses.
+        // nor are its two bits per clause that mark blocks of clauses. Its
+        // blocks of eight clauses taken apart are 104 bytes each.
         let solver_floats = if is_euler_only {
             3 * n + 7 * m // DmmState + Derivs + best_voltages
         } else {
             7 * n + 19 * m // + ScratchBuffers
         };
-        let solver_bytes = solver_floats * 8;
+        let solver_bytes = solver_floats * 8 + 13 * m;
         let formula_bytes = formula.heap_bytes() as u64;
         let estimated_bytes = solver_bytes + formula_bytes;
         let estimated_mb = estimated_bytes / (1024 * 1024);
 
         eprintln!("c Memory estimate: ~{} MB (n={}, m={}, k={})", estimated_mb, n, m, k);
         let kernel = spinsat::kernel::Kernel::best();
-        let sums = match spinsat::kernel::Sums::best(kernel, &formula) {
+        let reads = spinsat::kernel::Reads::best(kernel);
+        let sums = match spinsat::kernel::Sums::best(kernel, reads, &params, &formula) {
             spinsat::kernel::Sums::ByClause => "by clause",
             spinsat::kernel::Sums::ByVariable => "by variable",
         };
-        let reads = match (kernel, spinsat::kernel::Reads::best(kernel)) {
+        let reads = match (kernel, reads) {
             (spinsat::kernel::Kernel::Scalar, _) => "",
             (_, spinsat::kernel::Reads::Gather) => ", gathers",
             (_, spinsat::kernel::Reads::Loads) => ", plain loads",
