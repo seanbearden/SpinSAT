@@ -226,6 +226,8 @@ impl MethodStats {
 /// Result of a single restart attempt.
 struct AttemptResult {
     best_unsat: usize,
+    /// Voltages at the check that found `best_unsat`, not those the attempt ended with.
+    best_voltages: Vec<f64>,
     wall_time: f64,
     solution: Option<Vec<bool>>,
     signal_fired: Option<SignalKind>,
@@ -262,6 +264,7 @@ fn run_attempt(
     let mut near_miss = finisher.as_ref().map(|f| NearMissTracker::new(f.config().max_unsat));
     let mut step: u64 = 0;
     let mut best_unsat = formula.num_clauses();
+    let mut best_voltages = state.v.clone();
     let mut stagnation_counter: u32 = 0;
     let step_limit = max_steps.unwrap_or(u64::MAX);
     let mut signal_fired: Option<SignalKind> = None;
@@ -360,6 +363,7 @@ fn run_attempt(
             if formula.verify(&assignment) {
                 return AttemptResult {
                     best_unsat: 0,
+                    best_voltages: state.v.clone(),
                     wall_time: start.elapsed().as_secs_f64() - attempt_start,
                     solution: Some(assignment),
                     signal_fired: None,
@@ -414,6 +418,7 @@ fn run_attempt(
             let current_unsat = count_unsat(&derivs.c_m);
             if current_unsat < best_unsat {
                 best_unsat = current_unsat;
+                best_voltages.copy_from_slice(&state.v);
                 stagnation_counter = 0;
             } else {
                 stagnation_counter += 1;
@@ -433,9 +438,18 @@ fn run_attempt(
         }
     }
 
+    // An attempt stopped by the step limit or the clock may end between two checks,
+    // or before the first one, as every attempt of the probe strategy does.
+    let final_unsat = count_unsat(&derivs.c_m);
+    if final_unsat < best_unsat {
+        best_unsat = final_unsat;
+        best_voltages.copy_from_slice(&state.v);
+    }
+
     let wall_time = start.elapsed().as_secs_f64() - attempt_start;
     AttemptResult {
         best_unsat,
+        best_voltages,
         wall_time,
         solution: None,
         signal_fired,
@@ -576,8 +590,12 @@ fn apply_cdcl_feedback(
     params: &Params,
     config: &SolverConfig,
 ) {
-    for &lit in &feedback.fixed_literals {
-        formula.add_clause(&[lit]);
+    // A proof has to start from the input clauses. The next CaDiCaL call would take
+    // these literals as given, so its proof would not refute the input.
+    if config.proof_path.is_none() {
+        for &lit in &feedback.fixed_literals {
+            formula.add_clause(&[lit]);
+        }
     }
 
     if let Some(ref cdcl_voltages) = feedback.voltages {
@@ -779,6 +797,13 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
             return SolveResult::Sat(assignment);
         }
 
+        // Track best voltages across all restarts
+        let improved = attempt.best_unsat < best_unsat_ever;
+        if improved {
+            best_unsat_ever = attempt.best_unsat;
+            best_voltages = attempt.best_voltages;
+        }
+
         // Handle UNSAT signal: hand off to CaDiCaL with conflict budget
         if let Some(signal) = attempt.signal_fired {
             cdcl_handoff_count += 1;
@@ -860,10 +885,8 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
             continue;
         }
 
-        // Track best voltages across all restarts and update confidence
-        if attempt.best_unsat < best_unsat_ever {
-            best_unsat_ever = attempt.best_unsat;
-            best_voltages = state.v.clone();
+        // Update confidence
+        if improved {
             if restart_count > 0 {
                 // Only boost confidence for improvements AFTER the first attempt.
                 // The first attempt always "improves" from num_clauses — not meaningful.
@@ -1261,6 +1284,67 @@ mod tests {
         assert!(attempt.integration_time >= n * params.dt_min * (1.0 - 1e-12));
         assert!(attempt.integration_time <= n * params.dt_max * (1.0 + 1e-12));
         assert!((attempt.integration_time - state.t).abs() < 1e-9);
+    }
+
+    /// Run one attempt from the seed 42 start; also return the state it ended in.
+    fn attempt_on(f: &Formula, method: Method, config: &SolverConfig, max_steps: Option<u64>) -> (AttemptResult, DmmState) {
+        let params = Params::default();
+        let mut state = DmmState::new(f, 42, &params);
+        state.init_short_memory(f);
+        let mut derivs = Derivatives::new(f.num_vars, f.num_clauses());
+        let mut scratch = ScratchBuffers::new(f, &state);
+        let mut tracer: Option<Tracer> = None;
+        let attempt = run_attempt(
+            f, &mut state, &params, &mut derivs, &mut scratch, method, config, 60.0,
+            &Instant::now(), max_steps, None, &mut tracer, false, &mut DerivEngine::Loop,
+        );
+        (attempt, state)
+    }
+
+    fn unsatisfiable_formula() -> Formula {
+        let mut f = harder_formula();
+        for signs in 0..8 {
+            let lit = |v: i32| if signs >> (v - 1) & 1 == 0 { v } else { -v };
+            f.add_clause(&[lit(1), lit(2), lit(3)]);
+        }
+        f
+    }
+
+    fn violated(f: &Formula, v: &[f64]) -> usize {
+        (0..f.num_clauses())
+            .filter(|&m| crate::dmm::clause_constraint(f, m, v) >= 0.5)
+            .count()
+    }
+
+    /// The probe strategy compares methods by `best_unsat` after `probe_steps` steps.
+    /// The step limit ended the attempt before the first count, both methods scored
+    /// "every clause violated", and Euler won every tie.
+    #[test]
+    fn attempt_stopped_by_the_step_limit_reports_its_violated_clauses() {
+        let f = unsatisfiable_formula();
+        let config = SolverConfig::default();
+        for method in [Method::Euler, Method::Trapezoid] {
+            let (attempt, _) = attempt_on(&f, method, &config, Some(config.probe_steps));
+            assert!(attempt.solution.is_none());
+            assert!(attempt.best_unsat < f.num_clauses() / 2, "{method:?}: {}", attempt.best_unsat);
+        }
+    }
+
+    /// Warm and anti-phase restarts start from the "best" voltages. Those used to be
+    /// the voltages an attempt ended with, after a long wait without progress.
+    #[test]
+    fn best_voltages_are_those_of_the_best_check() {
+        let f = unsatisfiable_formula();
+        let config = SolverConfig {
+            stagnation_check_interval: 7,
+            stagnation_patience: 40,
+            ..Default::default()
+        };
+        // Strang ends each step with the constraints of the new voltages, so the
+        // count and the voltages belong together exactly.
+        let (attempt, end) = attempt_on(&f, Method::Strang, &config, None);
+        assert_eq!(violated(&f, &attempt.best_voltages), attempt.best_unsat);
+        assert_ne!(attempt.best_voltages, end.v);
     }
 
     #[test]
