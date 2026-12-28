@@ -13,7 +13,7 @@ lake env lean SpinSATProofs/Audit.lean   # prints the axioms of each main theore
 ```
 
 No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Quot.sound]`
-(Lean's standard three) for all 45 main theorems.
+(Lean's standard three) for all 55 main theorems.
 
 ## Model as formalised
 
@@ -50,6 +50,11 @@ No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Q
 | WCore | `wsum_Cm_ge_of_vertices`, `euler_wcore_growth` | the same with clause weights `w ≥ 0`: if `Σ w_m C_m ≥ K` at every vertex, the weighted memory grows at least as `α(K - δΣw)t`. With `Σw = 1` the best `K` is the LP value `val(F) = max_w min_a Σ w_m [a violates m]`, so memory is unbounded on every run whenever `val(F) > δ`, whatever the number of clauses | proved |
 | Pure | `push_sign`, `push_violated`, `pure_no_trap`, `pure_unsolved_steps` | on a pure formula (each variable has one polarity) under the code's clamped Euler step, any step sizes, any `x_s ∈ [0,1]`, `x_l ≥ 1`, `ζ ≥ 0`, rigidity `C²`: `Φ = Σ s_i v_i` never decreases and rises by `min(dt/4, 1)` in every unsolved step, so `Σ_unsolved min(dt/4,1) ≤ 2n`; with `dt ≥ 2^-7`, at most `1024 n` unsolved steps on every run | proved |
 | Floor | `Fp_satisfiable`, `floor_trap`, `PA_nonempty` | counterexample for the code's step: on the satisfiable `(¬y₁ ∨ ¬y₂ ∨ y₃) ∧ (y₁ ∨ y₂ ∨ ¬y₃)`, from every state with `v = (1,1,-1)`, the violated clause's `x_s ≥ 0.95`, the other's `x_s = 1` and both `x_l ≥ 600`, SpinSAT's Euler step with its floor `dt ≥ 2^-7` alternates forever between `(1,1,-1)` and `(-1,-1,1)` and never solves (code parameters, any `ζ ≥ 0`, cap `≥ 601`, gradient scale `κ ≥ 1/2`, any holding literal at ties) | proved |
+| Reduction | `reduce_step`, `reduce_iterate`, `same_inv_same_run` | Proposition 1 for the code, exactly: in `s = βt`, `ξ = x_s/ζ`, `y = ζx_l/β` the code's step (Euler, clamps, adaptive `dt`, linear `x_s`) **is** a step that depends on ten numbers only: `κ = αζ/β²`, `η = ε/ζ`, `b/β`, the `x_s` cap `S/ζ` (also in `1 - x_s/S`), the `x_l` floor and cap `ζℓ/β`, `ζX/β`, the step bounds `β dt_min`, `β dt_max`, and `γ, δ`. Equal ten numbers and equal reduced start give equal voltages at every step, so equal step counts | proved |
+| Reduction | `inv_qmap`, `inv_lmap`, `qmap_same_run`, `inv_eq_orbit` | the two exact symmetries: the `q`-map (`ζ, ε, S → qζ, qε, qS`; `α, ℓ, X → α/q, ℓ/q, X/q`; `x_s → q x_s`, `x_l → x_l/q`) and the `λ`-map above keep the ten numbers, and **any** two parameter sets with the same ten numbers differ by one `q`-map and one `λ`-map, so there are no others of this kind | proved |
+| Reduction | `inv_injective_defaults` | with the corrections held at the code's values (`b = 1`, `S = 1`, `ℓ = 1`, a fixed cap and step bounds) the ten numbers determine `α, β, ζ, ε`: in the solver as shipped, no rate drops out exactly | proved |
+| Reduction | `field_gap` | at a fixed reduced state the code's field minus the three-number field (corrections dropped) is exactly `Σ_m (b/β + y_m) x_s,m R_n,m`, so the gap is at most `Σ_m (b/β + y_m) x_s,m |R_n,m|`: small only while every `x_s` is small | proved |
+| Reduction | `three_numbers_not_enough` | **counterexample** to "`(α, β, ζ, ε)` act through `(κ, η, b/β)`": SpinSAT's defaults (`β = 20`, `γ, δ`, `b = S = ℓ = 1`, step bounds) with `ζ = 1/10, α = 5, ε = 10⁻³` against `ζ = 1/100, α = 50, ε = 10⁻⁴` (both `κ = 1/800`, `η = 1/100`, `b/β = 1/20`); two unit clauses, `v = (-0.9, -0.9)`, the same reduced memory `ξ = (9, 0)`, `y = (1/200, 1/200)`. One step later the first run is solved and the second is not, so their step counts differ. The gap comes from the factor `1 - x_s` (`x_s` = 0.9 against 0.09) | proved |
 
 ### The memory identities behind the large-size theory
 
@@ -146,10 +151,18 @@ the code's discrete step and any memory dynamics. The obvious extension, the pot
 1. **Fixed points.** The equivalence "fixed point ⇔ solution" holds for the uncapped flow (proved
    above, both rigidity forms). The capped system that the code runs has spurious fixed points at
    non-solutions, so the claim needs "without the cap" or an argument that they are unstable.
-2. **Scaling.** The exact symmetry needs the bare constant `b` and the `x_l` floor and cap to scale
-   with `λ`. Holding `b = 1` fixed breaks it, which is the "bare hold `1/β`" seen in the scaling runs.
-   The per-clause `α_m` clock (interval, floor `α_m ≥ 1`, reset values) is outside the theorem and
-   would need scaling too.
+2. **Scaling (Proposition 1).** Exact: the code depends on `(α, β, ζ, ε)` and its corrections
+   only through ten numbers (`reduce_step`), and the parameter maps that keep them are exactly the
+   `q`-map and the `λ`-map (`inv_eq_orbit`). So `(κ, η, b/β)` are exact **only if** the corrections
+   (`x_s` cap and the factor `1 - x_s/S`, `x_l` floor, start and cap, step bounds) are rescaled with
+   them. With the corrections at the code's values nothing drops out (`inv_injective_defaults`),
+   and the three-number law fails on a two-clause example (`three_numbers_not_enough`). The part
+   that is approximate is bounded at each state by `field_gap`: it is the rigidity push weighted by
+   `x_s`. No bound over a whole run follows, since the search is transiently chaotic (positive
+   Lyapunov exponents, measured by the referee). The per-clause `α_m` clock is outside all of this.
+   Floating point: the real-number maps hold for every factor; the binary64 code repeats a run
+   bit for bit only for powers of two (multiplying by `2^k` is exact), which is what the referee
+   measured (factors 2, 1/2, 1/4 identical on 10 of 10; 1.7, 3, 0.3 on 1 of 10).
 3. **Convergence rate near a solution.** With `x_s = 0` the paper's rigidity gives exponential decay
    of `C` (rate `b/2`); the code's `C²` rigidity gives only `~1/t` (follows from `div_code`, written
    out, not machine-checked).
