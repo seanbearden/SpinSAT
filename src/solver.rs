@@ -390,6 +390,7 @@ fn run_attempt(
                     if formula.verify(&assignment) {
                         return AttemptResult {
                             best_unsat: 0,
+                            best_voltages: state.v.clone(),
                             wall_time: start.elapsed().as_secs_f64() - attempt_start,
                             solution: Some(assignment),
                             signal_fired: None,
@@ -1296,7 +1297,7 @@ mod tests {
         let mut tracer: Option<Tracer> = None;
         let attempt = run_attempt(
             f, &mut state, &params, &mut derivs, &mut scratch, method, config, 60.0,
-            &Instant::now(), max_steps, None, &mut tracer, false, &mut DerivEngine::Loop,
+            &Instant::now(), max_steps, None, &mut tracer, false, &mut DerivEngine::Loop, None,
         );
         (attempt, state)
     }
