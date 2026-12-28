@@ -112,6 +112,8 @@ fn main() {
     let mut proof_path: Option<String> = None;
     let mut detect_unsat = false;
     let mut no_restart = false;
+    let mut fast_kernel = false;
+    let mut cli_max_steps: Option<u64> = None;
     let mut restart_mode = RestartMode::Cycling;
     let mut restart_noise: f64 = 0.05;
     let mut xl_decay: f64 = 0.5;
@@ -193,6 +195,13 @@ fn main() {
             }
             "--no-restart" => {
                 no_restart = true;
+            }
+            "--fast-kernel" => {
+                fast_kernel = true;
+            }
+            "--max-steps" => {
+                i += 1;
+                cli_max_steps = Some(checked(&args, i, "a whole number above 0", |v: &u64| *v > 0));
             }
             "--rigidity" => {
                 i += 1;
@@ -394,6 +403,8 @@ fn main() {
                 eprintln!("      --restart-noise <v> Noise scale for warm/anti-phase restarts (default: 0.05)");
                 eprintln!("      --xl-decay <v>      x_l decay factor for warm restarts (default: 0.5)");
                 eprintln!("      --no-restart       Disable restarts (single continuous integration run; overrides --stagnation-patience)");
+                eprintln!("      --fast-kernel      32-bit Euler kernel, 16 clauses at a time. Changes rounding: step counts differ (default: off)");
+                eprintln!("      --max-steps <n>    Stop with no answer after n integration steps in total (default: no limit)");
                 eprintln!("      --beta <val>       Short-term memory growth rate (default: 20)");
                 eprintln!("      --dt-min <val>     Smallest adaptive time step (default: 2^-7 = 0.0078125)");
                 eprintln!("      --gamma <val>      Short-term memory threshold (default: 0.25)");
@@ -452,6 +463,9 @@ fn main() {
     let run_start = std::time::Instant::now();
 
     if maxsat_mode {
+        if fast_kernel || cli_max_steps.is_some() {
+            eprintln!("c --fast-kernel and --max-steps do not apply in MaxSAT mode and are ignored");
+        }
         let mut params = Params::default();
         if let Some(v) = cli_beta { params.beta = v; }
         if let Some(v) = cli_dt_min { params.dt_min = v.min(params.dt_max); }
@@ -631,6 +645,8 @@ fn main() {
     config.time_already_used_secs = run_start.elapsed().as_secs_f64();
     config.enable_ser = enable_ser;
     config.finisher = finisher;
+    config.fast_kernel = fast_kernel;
+    config.max_steps = cli_max_steps;
 
     config.stagnation_patience = match cli_stagnation_patience {
         Some(p) => p.max(1),
@@ -683,6 +699,26 @@ fn main() {
             spinsat::kernel::Sums::ByVariable => "by variable",
         };
         eprintln!("c Kernel: {} (sums {})", kernel.name(), sums);
+        if config.fast_kernel {
+            // Mirrors the conditions in `solver::run_attempt`.
+            let usable = matches!(strategy, Strategy::Fixed(Method::Euler))
+                && !config.enable_ser
+                && !config.use_sparse_engine
+                && spinsat::fast::FastEuler::supports(&params);
+            match (usable, formula.fast_layout()) {
+                (true, Some(lay)) => {
+                    let (blocked, single) = lay.counts();
+                    eprintln!(
+                        "c Fast kernel: on, 32-bit, {} ({} clauses in blocks of 16, {:.0}% of lanes used, {} one at a time). Step counts differ from the default kernel",
+                        if kernel == spinsat::kernel::Kernel::Avx512 { "AVX-512" } else { "portable code (slow without AVX-512)" },
+                        blocked,
+                        100.0 * lay.fill(),
+                        single
+                    );
+                }
+                _ => eprintln!("c Fast kernel: asked for, but only plain Euler without --ser, --sparse-engine or --activity-threshold can use it; the default kernel runs"),
+            }
+        }
 
         // Conservative limit: 28 GB (competition machines have 30 GB)
         let max_bytes: u64 = 28 * 1024 * 1024 * 1024;

@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use crate::cdcl::{CdclResult, CdclSolver};
 use crate::dmm::{count_unsat, extract_assignment, is_solved, Derivatives, DmmState, Params};
+use crate::fast::FastEuler;
 use crate::finisher::{count_unsat_upto, Finisher, FinisherConfig, NearMissTracker};
 use crate::formula::Formula;
 use crate::integrator::{
@@ -153,6 +154,15 @@ pub struct SolverConfig {
     /// Near-miss finisher: a short PAWS local search from the dynamics' own
     /// near-solutions (see `finisher.rs`). None = off (default).
     pub finisher: Option<FinisherConfig>,
+    /// Use the fast Euler kernel (`crate::fast`): 32-bit floats, sixteen
+    /// clauses at a time. It changes rounding, so step counts differ from the
+    /// default kernel's. Off by default. Applies to Euler attempts without
+    /// SER, the sparse engine or clause skipping; other attempts use the
+    /// default kernel.
+    pub fast_kernel: bool,
+    /// Stop with no answer once this many integration steps were taken, over
+    /// all restarts. None = no limit (default).
+    pub max_steps: Option<u64>,
     #[cfg(feature = "trace")]
     pub trace_config: Option<crate::trace::TraceConfig>,
 }
@@ -190,6 +200,8 @@ impl Default for SolverConfig {
             use_sparse_engine: false,
             enable_ser: false,
             finisher: None,
+            fast_kernel: false,
+            max_steps: None,
             #[cfg(feature = "trace")]
             trace_config: None,
         }
@@ -301,8 +313,31 @@ fn run_attempt(
         None
     };
 
+    // The fast kernel keeps the state itself, in single precision, while the
+    // attempt runs. `fast_unsat` is its count of violated clauses for the
+    // step just taken; `state` and `derivs` are brought up to date (`store`)
+    // wherever the code below reads them.
+    let mut fast: Option<FastEuler> = if config.fast_kernel
+        && method == Method::Euler
+        && !config.enable_ser
+        && matches!(engine, DerivEngine::Loop)
+        && FastEuler::supports(params)
+    {
+        formula.fast_layout().map(|lay| FastEuler::new(lay, state, params))
+    } else {
+        None
+    };
+    let mut fast_unsat: Option<usize> = None;
+
     loop {
-        if method == Method::Bs3 {
+        if let Some(f) = fast.as_mut() {
+            let info = f.step(state, params, derivs);
+            last_dt = info.dt;
+            fast_unsat = Some(info.unsat);
+            if info.peak_xl > peak_xl_max {
+                peak_xl_max = info.peak_xl;
+            }
+        } else if method == Method::Bs3 {
             let fsal = fsal_state.as_mut().unwrap();
             let pi = pi_controller.as_mut().unwrap();
             let (dt, _err) = bs3_step_with_pi(
@@ -343,18 +378,30 @@ fn run_attempt(
         }
 
         // Track peak x_l value across all clauses
-        peak_xl_max = crate::kernel::max_with(crate::kernel::Kernel::best(), &state.x_l, peak_xl_max);
+        if fast.is_none() {
+            peak_xl_max = crate::kernel::max_with(crate::kernel::Kernel::best(), &state.x_l, peak_xl_max);
+        }
         step += 1;
 
         // Solution path trace recording (no-op when trace feature is off)
         if let Some(ref mut t) = *tracer {
+            if let Some(f) = fast.as_ref() {
+                f.store(state, derivs);
+            }
             t.record_step(state.t, &state.v);
             if trace_memory {
                 t.record_memory_step(state.t, &state.x_s, &state.x_l);
             }
         }
 
-        if is_solved(&derivs.c_m) {
+        let solved_now = match fast_unsat {
+            Some(u) => u == 0,
+            None => is_solved(&derivs.c_m),
+        };
+        if solved_now {
+            if let Some(f) = fast.as_ref() {
+                f.store(state, derivs);
+            }
             let assignment = extract_assignment(&state.v);
             if formula.verify(&assignment) {
                 return AttemptResult {
@@ -374,8 +421,14 @@ fn run_attempt(
         // Near-miss finisher: hand a copy of the assignment to a short local search.
         // The dynamics continue unchanged if it fails.
         if let (Some(fin), Some(tracker)) = (finisher.as_deref_mut(), near_miss.as_mut()) {
-            let u = count_unsat_upto(&derivs.c_m, fin.config().max_unsat);
+            let u = match fast_unsat {
+                Some(u) => u.min(fin.config().max_unsat + 1),
+                None => count_unsat_upto(&derivs.c_m, fin.config().max_unsat),
+            };
             if tracker.observe(u) {
+                if let Some(f) = fast.as_ref() {
+                    f.store(state, derivs);
+                }
                 let from = extract_assignment(&state.v);
                 let budget = (fin.config().budget_per_var * formula.num_vars as f64).ceil() as u64;
                 let seed = config
@@ -411,6 +464,9 @@ fn run_attempt(
         }
 
         if step.is_multiple_of(config.stagnation_check_interval) {
+            if let Some(f) = fast.as_ref() {
+                f.store(state, derivs);
+            }
 
             let current_unsat = count_unsat(&derivs.c_m);
             if current_unsat < best_unsat {
@@ -433,6 +489,11 @@ fn run_attempt(
                 }
             }
         }
+    }
+
+    // Hand the state back in full: the restart logic and the caller read it.
+    if let Some(f) = fast.as_ref() {
+        f.store(state, derivs);
     }
 
     // An attempt stopped by the step limit or the clock may end between two checks,
@@ -733,6 +794,14 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
         } else {
             None
         };
+        // The run's own step limit caps every attempt at what is left of it.
+        let max_steps = match (max_steps, config.max_steps) {
+            (a, Some(cap)) => {
+                let left = cap.saturating_sub(global_steps);
+                Some(a.map_or(left, |a| a.min(left)))
+            }
+            (a, None) => a,
+        };
 
         // Learned clauses from CaDiCaL change the formula: rebuild the finisher's copy.
         if let Some(ref f) = finisher {
@@ -1011,6 +1080,10 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
         } else {
             dmm_timeout
         };
+        if config.max_steps.is_some_and(|cap| global_steps >= cap) {
+            eprintln!("c Step limit of {} reached", config.max_steps.unwrap());
+            break;
+        }
         if start.elapsed().as_secs_f64() >= effective_timeout {
             if config.cdcl_fallback {
                 eprintln!(
