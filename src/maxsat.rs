@@ -22,7 +22,9 @@
 //!   the SAT solver's unbounded memory, so they win in the long run.
 //!
 //! A clause's weight multiplies its pull on the voltages (soft weights are
-//! divided by their mean first). docs/maxsat.md has the measurements.
+//! divided by their mean first). docs/maxsat.md has the measurements: in that
+//! test neither limit helped, and the mode did not compete with a local-search
+//! MaxSAT solver at equal time. It is kept as a measuring tool.
 
 use std::fs;
 use std::io::Write;
