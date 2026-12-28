@@ -219,8 +219,18 @@ fn main() {
                         no_restart = true;
                         finisher.get_or_insert_with(Default::default);
                     }
+                    // The settings tuned on Ramsey colorings (clauses of 3 to 15 literals), see
+                    // docs/wide-clauses.md: zeta 1, the paper's rigidity, no preprocessing,
+                    // PAWS finisher from 10 violated clauses.
+                    Some("wide") => {
+                        zeta = Some(1.0);
+                        auto_zeta = false;
+                        rigidity_linear = true;
+                        do_preprocess = false;
+                        finisher.get_or_insert_with(Default::default).max_unsat = 10;
+                    }
                     _ => {
-                        eprintln!("Invalid preset. Use: planted");
+                        eprintln!("Invalid preset. Use: planted, wide");
                         process::exit(1);
                     }
                 }
@@ -396,6 +406,7 @@ fn main() {
                 eprintln!("      --activity-threshold <v> Skip voltage derivs for satisfied clauses (0=off, try 0.01)");
                 eprintln!("      --ser              Enable SER convergence acceleration (grows dt near solution)");
                 eprintln!("      --preset planted   zeta 0.003, paper rigidity, no restarts, finisher (for planted 3-SAT)");
+                eprintln!("      --preset wide      zeta 1, paper rigidity, no preprocessing, finisher from 10 violated clauses (for long clauses, see docs/wide-clauses.md)");
                 eprintln!("      --finisher         Hand near-solutions (at most 3 violated clauses) to a short PAWS local search");
                 eprintln!("      --finisher-k <n>   Violated-clause limit for a handoff (default: 3; implies --finisher)");
                 eprintln!("      --finisher-budget <v> Local-search iterations per variable per handoff (default: 100; implies --finisher)");
