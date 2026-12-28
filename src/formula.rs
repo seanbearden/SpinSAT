@@ -18,6 +18,9 @@ pub struct Formula {
     /// Each variable's occurrences, for the kernel's variable-by-variable sums.
     /// Built on first use and dropped when a clause is added.
     by_variable: std::sync::OnceLock<Option<crate::kernel::ByVariable>>,
+    /// Where each clause sits for the fast kernel (`crate::fast`), which is
+    /// off by default. Built on first use and dropped when a clause is added.
+    fast: std::sync::OnceLock<Option<crate::fast::FastLayout>>,
 }
 
 /// A stretch of consecutive clauses that the derivative kernel treats alike.
@@ -44,6 +47,7 @@ impl Formula {
             packed: Vec::with_capacity(total),
             runs: Vec::new(),
             by_variable: std::sync::OnceLock::new(),
+            fast: std::sync::OnceLock::new(),
         };
         formula.starts.push(0);
         for clause in &raw_clauses {
@@ -101,6 +105,7 @@ impl Formula {
     /// derivative kernel reads voltages by these indices without a bounds check.
     pub fn add_clause(&mut self, raw_clause: &[i32]) {
         self.by_variable.take();
+        self.fast.take();
         let first = self.lits.len();
         for &lit in raw_clause {
             assert!(lit != 0, "literal 0 in a clause");
@@ -155,6 +160,12 @@ impl Formula {
             .as_ref()
     }
 
+    /// The fast kernel's layout of this formula, built on first use. None
+    /// for a formula too large for its 32-bit indices.
+    pub fn fast_layout(&self) -> Option<&crate::fast::FastLayout> {
+        self.fast.get_or_init(|| crate::fast::FastLayout::build(self)).as_ref()
+    }
+
     /// Bytes the formula holds on the heap, for the memory estimate: 20 per
     /// literal and 8 per clause, plus the kernel's occurrence table once built.
     pub fn heap_bytes(&self) -> usize {
@@ -163,6 +174,7 @@ impl Formula {
             + self.starts.len() * 8
             + self.runs.len() * std::mem::size_of::<Run>()
             + self.by_variable.get().and_then(Option::as_ref).map_or(0, |t| t.heap_bytes())
+            + self.fast.get().and_then(Option::as_ref).map_or(0, |t| t.heap_bytes())
     }
 
     /// Verify a Boolean assignment satisfies the formula.

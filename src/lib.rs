@@ -1,5 +1,6 @@
 pub mod cdcl;
 pub mod dmm;
+pub mod fast;
 pub mod finisher;
 pub mod formula;
 pub mod integrator;

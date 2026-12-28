@@ -144,9 +144,164 @@ that size.
 * **The other integration methods.** Trapezoid, RK4, BS3 and Strang call the
   same derivative kernel, so they gain too, but their own update loops are
   unchanged and their speed was not measured here.
-* **Single precision and reordered clauses.** A research port of these
-  dynamics (32-bit floats, 16 clauses per instruction, fused multiply-add,
-  clauses regrouped so that the sums can be vectorized) takes about 2 ns per
-  clause, against about 4 ns here. It does not reproduce this solver's
-  trajectories: its step counts match only in distribution. Anything of that
-  kind belongs behind a switch, with solve rates shown to hold.
+* **A fast kernel for the other methods, for `--ser`, for
+  `--activity-threshold` and for the sparse engine.** The fast kernel below
+  covers plain Euler only.
+
+## The fast kernel (`--fast-kernel`, off by default)
+
+Everything above keeps the bits of v0.5.15. The fast kernel (`src/fast.rs`)
+does not. It takes the same Euler step with the same formulas, and gives up
+the exact rounding for speed:
+
+* **32-bit floats** instead of 64-bit, so one AVX-512 register holds sixteen
+  clauses instead of eight values.
+* **Clauses regrouped into blocks of sixteen that share no variable.** Then
+  one instruction reads sixteen voltages and one adds sixteen terms into
+  `dv`, with no two terms of a block landing on the same variable. Clauses of
+  one to three literals go into one kind of block, clauses of four to six
+  literals (preprocessing's variable elimination makes them) into another.
+  Wider clauses, and clauses that name a variable twice, are done one at a
+  time.
+* **Sums into `dv` in block order**, not in clause order.
+* **The state update in the same pass** as the search for the largest
+  derivative, and the count of unsatisfied clauses taken from the compare
+  masks of the step itself.
+
+So the trajectory of a run differs from the default kernel's from the first
+steps on: same formula, same seed, another step count. Nothing recorded with
+the default kernel (the paper's step counts, the benchmark database) can be
+compared step for step with a run under this switch. That is why it is off
+unless asked for, and why `tests/fast_kernel.rs` checks that it is off.
+
+What it keeps:
+
+* **The same bits on every machine.** There is no fused multiply-add, and
+  the portable code (used where AVX-512 is missing) performs the same
+  operations in the same order as the AVX-512 code. A test runs both for
+  3,000 steps and compares every bit. The portable code is slower than the
+  default kernel, so the switch is only worth setting on an AVX-512 machine.
+* **The equations.** One step agrees with the default kernel to single
+  precision (tested to a relative 1e-4 on five formulas, three parameter
+  sets, seven states each). The `alpha_m` clock, restarts, the finisher and
+  the solution check run unchanged: at each of them the 32-bit state is
+  written back into the solver's 64-bit state.
+
+It is used only for plain Euler (`-m euler`, the default), without `--ser`,
+`--sparse-engine` or `--activity-threshold`. With any of those the solver
+says so and runs the default kernel.
+
+`--max-steps <n>` ends a run after `n` integration steps in total, over all
+restarts, and prints `s UNKNOWN`. It exists so that two kernels can be
+compared at the same amount of work on any machine.
+
+### Measured speed
+
+Same machine as above (Intel Xeon at 2.30 GHz, family 6, model 167, AVX-512,
+4 virtual CPUs, one run at a time). Not the competition's machine.
+
+Method: the 20 files of `benchmarks/submission/`, default settings, seed 1.
+Each file is run to 20,000 steps and to 120,000 steps (`--max-steps`), and
+the speed is the 100,000 steps between them over the CPU time between them,
+so start-up and preprocessing cancel; twice per file. Files that are solved
+before 120,000 steps use 2,000 and 12,000 steps instead, six times. Each
+cell is the median over the runs of the four files of that size, lowest and
+highest in brackets. "Portable" is the fast kernel's code for machines
+without AVX-512, run here by setting `SPINSAT_KERNEL=avx2`.
+
+| Variables | Default kernel (avx512) | Fast kernel (avx512) | Fast kernel (portable) | Gain of the fast kernel, per file |
+|-----------|-------------------------|----------------------|------------------------|-----------------------------------|
+| 500 | 100,636 (92,302 to 123,341) | 171,952 (153,822 to 211,754) | 29,574 (28,534 to 32,128) | 1.8x (1.6 to 1.8) |
+| 750 | 67,592 (43,280 to 73,617) | 134,767 (121,104 to 610,799) | 19,432 (16,910 to 20,613) | 2.0x (1.8 to 2.1) |
+| 1,000 | 49,884 (47,742 to 51,451) | 99,290 (96,730 to 108,536) | 13,807 (11,750 to 13,908) | 2.0x (1.9 to 2.1) |
+| 1,500 | 32,903 (32,179 to 35,116) | 66,409 (64,155 to 70,187) | 9,082 (8,927 to 9,323) | 2.0x (1.9 to 2.2) |
+| 2,000 | 25,412 (24,473 to 26,158) | 50,647 (48,641 to 53,235) | 6,782 (6,607 to 6,896) | 2.0x (2.0 to 2.0) |
+
+Over the 20 files the fast kernel takes 1.98 times as many steps per second
+as the default kernel (median; 1.61 to 2.16). A single run lies within 1% of
+its cell's median (median; within 4% for nine runs in ten). The 610,799 is
+one 10,000-step measurement whose time difference was too small to trust;
+it does not move a median.
+
+The portable code reaches 0.27 times the default AVX-512 kernel's speed
+(0.25 to 0.31), about what the default `scalar` kernel reaches. So without
+AVX-512 the switch costs speed and should be left off.
+
+The default kernel's speeds here are not the ones in the table further up
+(49,884 against 47,767 at 1,000 variables): that table divides by the whole
+run's CPU time, start-up included, and its 8-second limit cuts preprocessing
+short (preprocessing may use a tenth of the limit), so the dynamics there
+ran on a slightly different formula. To compare kernels, use `--max-steps`
+and a long time limit, as here.
+
+Per clause and step, whole step included: 2.3 ns with the fast kernel and
+4.6 ns with the default kernel at 2,000 variables (8,549 clauses after
+preprocessing, 50,647 and 25,412 steps per second).
+
+### Limits
+
+* A 32-bit float cannot add an increment smaller than about 6e-8 of its
+  value. Long-term memory `x_l` may grow to 10,000 times the number of
+  clauses; once a clause's `x_l` is above about 1.7e7, a small step's
+  increment is lost for that clause. Runs long enough to get there were not
+  tested.
+* The solve-rate test below covers planted 3-SAT at 500 and 1,000 variables.
+  Uniform formulas, wide clauses and competition instances were not tested.
+
+### Do solve rates hold? Not shown by the test set for it; no sign that they drop
+
+The question: with different rounding, does a run still need the same number
+of steps, in distribution? The plan was written down before the kernel
+existed, with the margins that would count as "the same". The plan, every
+row and the scripts are in `tools/fast-kernel/`.
+
+Formulas: planted 3-SAT from `scripts/gen_benchmarks.py` (ratio 4.3, p0 =
+0.08), new seeds. Each formula was run with solver seeds 1, 2 and 3 under
+both kernels, with the same cap on steps (`--max-steps`; the caps came from a
+pilot of the default kernel alone, on other formulas). Two numbers per arm,
+each with a 90% interval from 10,000 resamples of the formulas:
+
+* D, the share solved by the fast kernel minus the share solved by the
+  default kernel. Margin fixed in advance: the interval inside -0.10 to +0.10.
+* R, the fast kernel's step count over the default kernel's, at the median
+  run, or at the 25th percentile where fewer than 60% were solved. Margin: the
+  interval inside 0.67 to 1.50.
+
+| Arm | Pairs | Solved, default | Solved, fast | D (90%) | R (90%) | By the rule |
+|-----|-------|-----------------|--------------|---------|---------|-------------|
+| 500 variables, default settings, cap 250,000 | 300 | 69.3% | 67.0% | -0.023 (-0.067 to +0.020) | 0.76 (0.62 to 1.12) | undecided: R reaches below 0.67 |
+| 1,000 variables, default settings, cap 1,000,000 | 300 | 40.0% | 47.0% | +0.070 (+0.020 to +0.120) | 0.95 (0.78 to 1.15) | undecided: D reaches above +0.10 |
+| 1,000 variables, `--preset planted`, cap 250,000 | 150 | 58.0% | 57.3% | -0.007 (-0.060 to +0.047) | 0.89 (0.65 to 1.25) | undecided: R reaches below 0.67 |
+
+**So the test did not show that solve rates hold.** Its rule needed the two
+arms with default settings to pass, and neither did. No arm failed either:
+every miss is on the side of the fast kernel doing better (fewer steps, or
+more formulas solved), and every interval includes "no difference" or sits
+next to it. All 428 models the fast kernel printed in these arms satisfy
+their formula (as do the 137 of the repeat below).
+
+Two things measured afterwards, to read those misses. Their rules were
+written down before their runs, but after the table above was known:
+
+* **A repeat at 1,000 variables on 100 other formulas** (300 pairs), because
+  the first run there had the fast kernel solving more (47% against 40%).
+  The repeat: 45.7% against 45.7%, D = 0.000 (-0.043 to +0.040), R = 1.12
+  (0.79 to 1.42), inside both margins. The excess in the first run was
+  chance. Over all 600 pairs at this size D = +0.035 (+0.003 to +0.067) and
+  R = 1.00 (0.82 to 1.16).
+* **A yardstick: the default kernel against itself with other seeds** (seeds
+  11 to 13 against seeds 1 to 3, same formulas). At 500 variables this gave
+  D = +0.017 (-0.027 to +0.060) and R = 0.82 (0.68 to 1.08): a change of
+  seed alone moves R nearly to the edge of the margin. At 1,000
+  variables it gave D = +0.080 (+0.030 to +0.130) and R = 0.87 (0.71 to
+  1.12): by the same rule the default kernel is "undecided" against itself,
+  with the same miss as the fast kernel's first run there. Seeds 1 to 3 of
+  the default kernel happened to solve few of those 100 formulas (40%, where
+  its other seeds solved 48% and the fast kernel 47%).
+
+What this supports: on planted 3-SAT of 500 and 1,000 variables, the fast
+kernel's step counts differ from the default kernel's about as much as
+another seed's do, and nothing points to fewer solves. What it does not
+support: a claim of equal solve rates with these margins (the intervals of R
+are wider than the plan assumed, so 300 pairs could not settle it), or any
+claim about other formula families, larger sizes, or longer runs.
