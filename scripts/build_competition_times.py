@@ -32,8 +32,8 @@ def stem(name: str) -> str:
     return re.sub(r"(\.cnf|\.bz2|\.xz|\.gz)+$", "", name.rsplit("/", 1)[-1]).lower()
 
 
-def track_hashes(conn: sqlite3.Connection, year: int) -> dict[str, str]:
-    """Map puzzle name to GBD hash within one year's random track.
+def track_hashes(conn: sqlite3.Connection, track: str) -> dict[str, str]:
+    """Map puzzle name to GBD hash within one track, e.g. random_2017.
 
     Names repeat across years for different files, so the year matters.
     """
@@ -41,10 +41,10 @@ def track_hashes(conn: sqlite3.Connection, year: int) -> dict[str, str]:
     for gbd_hash, name in conn.execute(
         "SELECT f.hash, f.value FROM instance_files f JOIN instance_tracks t USING (hash)"
         " WHERE t.value = ?",
-        (f"random_{year}",),
+        (track,),
     ):
         if found.setdefault(stem(name), gbd_hash) != gbd_hash:
-            raise ValueError(f"{name} names two files in random_{year}")
+            raise ValueError(f"{name} names two files in {track}")
     return found
 
 
@@ -76,7 +76,7 @@ def main() -> None:
         rows = [
             row
             for year, path in ((2017, args.csv_2017), (2018, args.csv_2018))
-            for row in best_times(path, year, track_hashes(conn, year))
+            for row in best_times(path, year, track_hashes(conn, f"random_{year}"))
         ]
     OUTPUT.parent.mkdir(exist_ok=True)
     with OUTPUT.open("w", newline="") as handle:

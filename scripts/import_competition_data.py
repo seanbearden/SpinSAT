@@ -11,8 +11,9 @@ Usage:
     # Import from Anniversary Track SQLite (recommended first import)
     python3 scripts/import_competition_data.py --anni-db path/to/base.db --anni-csv path/to/anni-seq.csv
 
-    # Import from SAT Competition detailed results
-    python3 scripts/import_competition_data.py --csv path/to/detailed_results.csv --competition sc2024
+    # Import from SAT Competition detailed results. When the file names puzzles
+    # instead of giving hashes, --competition must be the track (random_2017).
+    python3 scripts/import_competition_data.py --csv path/to/random.csv --competition random_2017
 
     # Show what's in the DB
     python3 scripts/import_competition_data.py --status
@@ -20,9 +21,12 @@ Usage:
 
 import argparse
 import csv
+import re
 import sqlite3
 import sys
 from pathlib import Path
+
+from build_competition_times import stem, track_hashes
 
 PROJECT_ROOT = Path(__file__).parent.parent
 BENCHMARKS_DB = PROJECT_ROOT / "benchmarks.db"
@@ -94,6 +98,23 @@ def show_status():
     conn.close()
 
 
+# The competitions write the answer in their own words.
+ANSWERS = {
+    "SAT": "SAT",
+    "SATISFIABLE": "SAT",
+    "SAT-VERIFIED": "SAT",
+    "UNSAT": "UNSAT",
+    "UNSATISFIABLE": "UNSAT",
+    "UNSAT-VERIFIED": "UNSAT",
+}
+
+
+def normalize_status(text):
+    """Map a published result to SAT or UNSAT; keep anything else as written."""
+    text = (text or "").strip().upper()
+    return ANSWERS.get(text, text or "UNKNOWN")
+
+
 def import_generic_csv(csv_path, competition, delimiter=","):
     """Import a generic CSV with columns: instance/hash, solver, status, time."""
     if not BENCHMARKS_DB.exists():
@@ -110,7 +131,8 @@ def import_generic_csv(csv_path, competition, delimiter=","):
         reader = csv.DictReader(f, delimiter=delimiter)
         headers = reader.fieldnames
 
-        # Try to identify columns
+        # Try to identify columns. "result" goes first: where a file has both,
+        # "status" only says how the run ended ("complete").
         hash_col = None
         for candidate in ["hash", "instance_hash", "instance", "benchmark"]:
             if candidate in headers:
@@ -124,13 +146,14 @@ def import_generic_csv(csv_path, competition, delimiter=","):
                 break
 
         status_col = None
-        for candidate in ["status", "result", "answer"]:
+        for candidate in ["result", "status", "answer"]:
             if candidate in headers:
                 status_col = candidate
                 break
 
         time_col = None
-        for candidate in ["time_s", "time", "runtime", "cpu_time", "wallclock"]:
+        for candidate in ["time_s", "time", "runtime", "cpu_time", "cpu time",
+                          "wallclock", "wallclock time"]:
             if candidate in headers:
                 time_col = candidate
                 break
@@ -145,10 +168,21 @@ def import_generic_csv(csv_path, competition, delimiter=","):
         print(f"Importing from {csv_path}")
         print(f"  Columns: hash={hash_col}, solver={solver_col}, status={status_col}, time={time_col}")
 
+        names = None  # puzzle name -> GBD hash, read when the first name turns up
+        unmatched = set()
         for row in reader:
             instance_hash = row[hash_col]
+            if not re.fullmatch(r"[0-9a-f]{32}", instance_hash):
+                if names is None:
+                    names = track_hashes(conn, competition)
+                puzzle = names.get(stem(instance_hash))
+                if puzzle is None:
+                    unmatched.add(instance_hash)
+                    skipped += 1
+                    continue
+                instance_hash = puzzle
             solver = row[solver_col]
-            status = row.get(status_col, "UNKNOWN") if status_col else "UNKNOWN"
+            status = normalize_status(row.get(status_col)) if status_col else "UNKNOWN"
             time_s = None
             if time_col and row.get(time_col):
                 try:
@@ -169,6 +203,9 @@ def import_generic_csv(csv_path, competition, delimiter=","):
     conn.commit()
     conn.close()
     print(f"  Imported: {imported}, Skipped: {skipped}")
+    if unmatched:
+        print(f"  {len(unmatched)} puzzles are not in the instance database under track "
+              f"'{competition}', e.g. {min(unmatched)}")
 
 
 def import_anniversary_data(anni_csv, anni_db=None):
@@ -198,11 +235,18 @@ def import_anniversary_data(anni_csv, anni_db=None):
 
     with open(anni_csv) as f:
         reader = csv.DictReader(f)
-        solvers = [col for col in reader.fieldnames if col != "hash"]
+        not_solvers = {"hash", "benchmark", "verified-result", "claimed-result"}
+        solvers = [col for col in reader.fieldnames if col not in not_solvers]
+        answers = dict(conn.execute("SELECT hash, result FROM instances"))
         print(f"  Found {len(solvers)} solvers: {', '.join(solvers[:5])}...")
 
         for row in reader:
             instance_hash = row["hash"]
+            answer = normalize_status(row.get("verified-result"))
+            if answer not in ("SAT", "UNSAT"):
+                answer = normalize_status(answers.get(instance_hash))
+            if answer not in ("SAT", "UNSAT"):
+                answer = "SOLVED"
             for solver in solvers:
                 time_str = row.get(solver, "").strip()
                 if not time_str:
@@ -213,8 +257,9 @@ def import_anniversary_data(anni_csv, anni_db=None):
                 except ValueError:
                     continue
 
-                # Determine status: if time < 5000 (timeout), it was solved
-                status = "SAT" if time_s < 5000.0 else "TIMEOUT"
+                # Below the 5000 s limit it was solved; the puzzle decides whether
+                # that means SAT or UNSAT (almost half of them are UNSAT).
+                status = answer if time_s < 5000.0 else "TIMEOUT"
 
                 cursor.execute("""
                     INSERT OR REPLACE INTO competition_results

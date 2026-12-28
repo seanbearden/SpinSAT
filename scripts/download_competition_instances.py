@@ -29,8 +29,12 @@ def download_instance(hash_id, filename, output_dir):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Strip .xz extension for output filename
-    cnf_name = filename.replace(".xz", "") if filename.endswith(".xz") else filename
+    # Strip .xz, and put the GBD hash in front: different puzzles share a name
+    # (fla-barthel-400-1 is one file in 2017 and another in 2018), and
+    # benchmark_suite.py files results under the hash it finds there.
+    cnf_name = filename.removesuffix(".xz")
+    if not cnf_name.startswith(f"{hash_id}-"):
+        cnf_name = f"{hash_id}-{cnf_name}"
     output_path = output_dir / cnf_name
 
     if output_path.exists():
@@ -46,7 +50,10 @@ def download_instance(hash_id, filename, output_dir):
         if filename.endswith(".xz"):
             data = lzma.decompress(data)
 
-        output_path.write_bytes(data)
+        # Rename at the end, so an interrupted write is never taken for the file
+        partial = output_path.with_suffix(".part")
+        partial.write_bytes(data)
+        partial.replace(output_path)
         return str(output_path), "downloaded"
     except Exception as e:
         return None, str(e)

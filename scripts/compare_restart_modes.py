@@ -44,6 +44,15 @@ def run_instance(cnf_path, mode, timeout=120, seed=42):
         return timeout, "T/O", -1
 
 
+def par2(total, timeout):
+    """Solve times, plus twice the limit for each unsolved instance.
+
+    `total["time"]` holds solved instances only: a run that gave up early did not
+    take the whole limit, so it cannot be subtracted afterwards.
+    """
+    return total["time"] + total["timeouts"] * 2 * timeout
+
+
 def main():
     timeout = 120
     instances = []
@@ -79,8 +88,8 @@ def main():
         for mode in MODES:
             t, status, restarts = run_instance(cnf, mode, timeout)
             results[mode] = (t, status, restarts)
-            totals[mode]["time"] += t
             if status == "SAT":
+                totals[mode]["time"] += t
                 totals[mode]["solved"] += 1
             else:
                 totals[mode]["timeouts"] += 1
@@ -118,19 +127,11 @@ def main():
     print(f"{'PAR-2':<45}", end="")
     for mode in MODES:
         t = totals[mode]
-        par2 = t["time"] + t["timeouts"] * 2 * timeout
-        # Only count time for solved instances
-        solved_time = t["time"] - t["timeouts"] * timeout
-        par2_correct = solved_time + t["timeouts"] * 2 * timeout
-        print(f" {par2_correct:>7.1f}{'':>7}", end="")
+        print(f" {par2(t, timeout):>7.1f}{'':>7}", end="")
     print()
 
     # Winner
-    par2_scores = {}
-    for mode in MODES:
-        t = totals[mode]
-        solved_time = t["time"] - t["timeouts"] * timeout
-        par2_scores[mode] = solved_time + t["timeouts"] * 2 * timeout
+    par2_scores = {mode: par2(totals[mode], timeout) for mode in MODES}
 
     best_mode = min(par2_scores, key=lambda m: par2_scores[m])
     print(f"\nBest mode: {best_mode} (PAR-2: {par2_scores[best_mode]:.1f})")

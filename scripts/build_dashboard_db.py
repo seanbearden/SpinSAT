@@ -50,7 +50,9 @@ def repair_hashes(conn: sqlite3.Connection) -> int:
 
     Runs recorded without the puzzle file at hand stored SHA-256 of the file
     name. The run's own command line lists those names, and each starts with
-    the GBD hash, so the mapping is exact.
+    the GBD hash, so the mapping is exact. The first cloud runs did not store a
+    command line and used plain names; those are matched against the known file
+    names, unless two puzzles share one.
     """
     fixed = 0
     commands = conn.execute("SELECT run_id, cli_command FROM runs WHERE cli_command IS NOT NULL")
@@ -60,6 +62,19 @@ def repair_hashes(conn: sqlite3.Connection) -> int:
             fixed += conn.execute(
                 "UPDATE results SET instance_hash = ? WHERE run_id = ? AND instance_hash = ?",
                 (gbd_hash, run_id, name_hash),
+            ).rowcount
+    puzzles: dict[str, set[str]] = {}
+    for gbd_hash, name in conn.execute("SELECT hash, value FROM instance_files"):
+        name = (name or "").removesuffix(".xz")
+        puzzles.setdefault(hashlib.sha256(name.encode()).hexdigest(), set()).add(gbd_hash)
+    unknown = conn.execute(
+        "SELECT DISTINCT instance_hash FROM results WHERE length(instance_hash) = 64"
+    )
+    for (name_hash,) in unknown.fetchall():
+        if len(puzzles.get(name_hash, ())) == 1:
+            fixed += conn.execute(
+                "UPDATE results SET instance_hash = ? WHERE instance_hash = ?",
+                (*puzzles[name_hash], name_hash),
             ).rowcount
     return fixed
 
@@ -113,7 +128,7 @@ def build(source: Path, target: Path, release: str, commit: str) -> None:
         if not conn.execute("SELECT EXISTS (SELECT 1 FROM results)").fetchone()[0]:
             raise ValueError(f"{source} has no results")
         print(f"{add_runs(conn)} runs added from {RUNS_DIR.name}/")
-        fixed = repair_hashes(conn)
+        fixed = repair_hashes(conn) if "instance_files" in tables else 0
         if "competition_best" in tables:
             add_competition_times(conn)
         print(f"{fixed} results matched back to their puzzle")

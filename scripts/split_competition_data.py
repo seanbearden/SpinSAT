@@ -16,6 +16,8 @@ import sqlite3
 import shutil
 from pathlib import Path
 
+from benchmark_suite import update_competition_best
+
 PROJECT_ROOT = Path(__file__).parent.parent
 BENCHMARKS_DB = PROJECT_ROOT / "benchmarks.db"
 ARCHIVE_DB = PROJECT_ROOT / "competition_archive.db"
@@ -74,15 +76,14 @@ def split_competition_data(dry_run=False, keep_original=False):
         return
 
     # Step 1: Create archive DB
-    print(f"\nCreating archive: {ARCHIVE_DB}")
-    if ARCHIVE_DB.exists():
-        ARCHIVE_DB.unlink()
+    # An archive from an earlier split is the only copy of those rows: add to it.
+    print(f"\n{'Adding to' if ARCHIVE_DB.exists() else 'Creating'} archive: {ARCHIVE_DB}")
 
     archive_conn = sqlite3.connect(str(ARCHIVE_DB))
     archive_cursor = archive_conn.cursor()
 
     archive_cursor.execute("""
-        CREATE TABLE competition_results (
+        CREATE TABLE IF NOT EXISTS competition_results (
             instance_hash TEXT NOT NULL,
             competition TEXT NOT NULL,
             solver TEXT NOT NULL,
@@ -91,14 +92,14 @@ def split_competition_data(dry_run=False, keep_original=False):
             PRIMARY KEY (instance_hash, competition, solver)
         )
     """)
-    archive_cursor.execute("CREATE INDEX idx_comp_hash ON competition_results(instance_hash)")
-    archive_cursor.execute("CREATE INDEX idx_comp_solver ON competition_results(solver)")
+    archive_cursor.execute("CREATE INDEX IF NOT EXISTS idx_comp_hash ON competition_results(instance_hash)")
+    archive_cursor.execute("CREATE INDEX IF NOT EXISTS idx_comp_solver ON competition_results(solver)")
 
     # Step 2: Copy data to archive
     cursor.execute("SELECT * FROM competition_results")
     rows = cursor.fetchall()
     archive_cursor.executemany(
-        "INSERT INTO competition_results VALUES (?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO competition_results VALUES (?, ?, ?, ?, ?)",
         rows
     )
     archive_conn.commit()
@@ -111,23 +112,8 @@ def split_competition_data(dry_run=False, keep_original=False):
     print(f"  Archived {archived:,} rows ({archive_size:.1f} MB)")
 
     # Step 3: Ensure competition_best is populated
-    cursor.execute("DELETE FROM competition_best")
-    cursor.execute("""
-        INSERT INTO competition_best
-            (instance_hash, best_solver, best_time_s, competition, timeout_s)
-        SELECT
-            cr.instance_hash,
-            cr.solver,
-            MIN(cr.time_s),
-            cr.competition,
-            5000
-        FROM competition_results cr
-        WHERE cr.status IN ('SAT', 'SATISFIABLE')
-          AND cr.instance_hash IN (SELECT DISTINCT instance_hash FROM results)
-        GROUP BY cr.instance_hash
-    """)
-    best_updated = cursor.rowcount
-    print(f"  competition_best: {best_updated} rows (benchmarked instances only)")
+    best_updated = update_competition_best(cursor)
+    print(f"  competition_best: {best_updated} rows new or faster (benchmarked instances only)")
 
     # Step 4: Drop competition_results from main DB
     if not keep_original:

@@ -17,6 +17,7 @@ Usage (via optuna_tune.py):
     python3 scripts/optuna_tune.py --campaign campaigns/tune_ode_full.yaml --cloud --cloud-cleanup
 """
 
+import glob
 import json
 import os
 import subprocess
@@ -26,7 +27,10 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import yaml
+
 PROJECT_ROOT = Path(__file__).parent.parent
+WORKER_INSTANCES = "/opt/spinsat/instances"  # on the VM
 
 
 class CloudOptunaError(Exception):
@@ -78,9 +82,11 @@ class CloudOptuna:
             raise CloudOptunaError(f"gcloud failed: {' '.join(args)}\n{result.stderr}")
         return result
 
-    def _gsutil(self, args, check=True, timeout=300):
+    def _gsutil(self, args, check=True, timeout=300, stdin=""):
         cmd = ["gsutil"] + args
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, input=stdin
+        )
         if check and result.returncode != 0:
             raise CloudOptunaError(f"gsutil failed: {' '.join(args)}\n{result.stderr}")
         return result
@@ -232,26 +238,42 @@ class CloudOptuna:
             return
 
         print(f"  Uploading {len(to_upload)} instances to GCS ({len(existing)} already there)...")
-        # Upload in parallel with gsutil -m
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
-            for path in to_upload:
-                f.write(f"{path}\n")
-            filelist = f.name
-
+        # Upload in parallel with gsutil -m; `cp -I` reads the paths from stdin
         try:
-            self._gsutil(["-m", "cp", "-I", gcs_dir], check=True, timeout=600)
+            self._gsutil(["-m", "cp", "-I", gcs_dir], timeout=600, stdin="\n".join(to_upload))
         except CloudOptunaError:
             # Fall back to sequential
             for path in to_upload:
                 self._gsutil(["cp", path, gcs_dir], timeout=120)
-        finally:
-            os.unlink(filelist)
+
+    def worker_campaign(self):
+        """The campaign as the workers must run it.
+
+        It names this campaign's own puzzles, because the bucket also holds those
+        of every earlier campaign, and carries the command-line overrides, which
+        the YAML file does not have.
+        """
+        with open(self.campaign_path) as f:
+            campaign = yaml.safe_load(f)
+        names = [os.path.basename(p) for p in self.config.resolved_instances]
+        if len(set(names)) != len(names):
+            raise CloudOptunaError("two instances have the same file name; workers would mix them up")
+        campaign["instances"] = {
+            "patterns": [f"{WORKER_INSTANCES}/{glob.escape(name)}" for name in names]
+        }
+        campaign["objective"]["timeout_s"] = self.config.timeout_s
+        campaign["budget"]["n_trials"] = self.config.n_trials
+        return campaign, names
 
     def _upload_campaign(self):
-        """Upload campaign YAML to GCS."""
-        gcs_path = f"gs://{self.bucket}/optuna/campaign.yaml"
-        print(f"  Uploading campaign config...")
-        self._gsutil(["cp", self.campaign_path, gcs_path])
+        """Upload the workers' campaign and the list of its puzzles to GCS."""
+        print("  Uploading campaign config...")
+        campaign, names = self.worker_campaign()
+        bucket_dir = f"gs://{self.bucket}/optuna"
+        listing = "".join(f"{bucket_dir}/instances/{name}\n" for name in names)
+        self._gsutil(["cp", "-", f"{bucket_dir}/campaign.yaml"],
+                     stdin=yaml.safe_dump(campaign, sort_keys=False))
+        self._gsutil(["cp", "-", f"{bucket_dir}/instances.txt"], stdin=listing)
 
     # ------------------------------------------------------------------
     # Worker VMs
@@ -260,7 +282,7 @@ class CloudOptuna:
     def _create_worker_startup_script(self, db_url, worker_id):
         """Generate the startup script for a worker VM."""
         gcs_solver = f"gs://{self.bucket}/optuna/spinsat"
-        gcs_instances = f"gs://{self.bucket}/optuna/instances/"
+        gcs_instance_list = f"gs://{self.bucket}/optuna/instances.txt"
         gcs_campaign = f"gs://{self.bucket}/optuna/campaign.yaml"
         n_trials = self.config.n_trials
 
@@ -297,26 +319,15 @@ chmod +x /opt/spinsat/spinsat
 echo "Solver version: $(/opt/spinsat/spinsat -V 2>&1 || true)"
 
 # Download instances
-mkdir -p /opt/spinsat/instances
-gsutil -m cp "{gcs_instances}*" /opt/spinsat/instances/
-echo "Instances: $(ls /opt/spinsat/instances/*.cnf 2>/dev/null | wc -l)"
+mkdir -p {WORKER_INSTANCES}
+gsutil cat {gcs_instance_list} | gsutil -m cp -I {WORKER_INSTANCES}/
+echo "Instances: $(ls {WORKER_INSTANCES}/*.cnf 2>/dev/null | wc -l)"
 
 # Download campaign config + tuning scripts
 gsutil cp {gcs_campaign} /opt/spinsat/campaign.yaml
 gsutil cp "gs://{self.bucket}/optuna/scripts/optuna_tune.py" /opt/spinsat/optuna_tune.py
 gsutil cp "gs://{self.bucket}/optuna/scripts/campaign_config.py" /opt/spinsat/campaign_config.py
 gsutil cp "gs://{self.bucket}/optuna/scripts/benchmark_suite.py" /opt/spinsat/benchmark_suite.py
-
-# Patch campaign to use local instance paths (replace entire patterns block)
-python3 -c "
-import yaml, sys
-with open('/opt/spinsat/campaign.yaml') as f:
-    cfg = yaml.safe_load(f)
-cfg['instances']['patterns'] = ['/opt/spinsat/instances/*.cnf']
-with open('/opt/spinsat/campaign.yaml', 'w') as f:
-    yaml.dump(cfg, f, default_flow_style=False)
-print('Patched campaign.yaml instances to /opt/spinsat/instances/*.cnf')
-"
 
 # Patch SOLVER_CMD in optuna_tune.py to use downloaded binary
 sed -i 's|^SOLVER_CMD = .*|SOLVER_CMD = "/opt/spinsat/spinsat"|' /opt/spinsat/optuna_tune.py
