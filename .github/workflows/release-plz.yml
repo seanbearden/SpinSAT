@@ -83,6 +83,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Move results filed under the wrong puzzle
+        run: if [ -f benchmarks.db ]; then python3 scripts/correct_results.py benchmarks.db; fi
+
       - name: Check the binary is a static Linux executable
         run: |
           file target/x86_64-unknown-linux-musl/release/spinsat | tee /dev/stderr | grep -q 'ELF 64-bit.*x86-64'

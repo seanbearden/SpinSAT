@@ -4,8 +4,9 @@
 The release asset `benchmarks.db` carries metadata for every known competition
 instance (~27 MB). The dashboard only needs the instances SpinSAT was actually
 run on, so this copies the database, repairs results filed under a file name
-instead of a puzzle hash, adds the official competition times, drops the rest,
-and adds a `site_info` table saying which release and commit it was built from.
+instead of a puzzle hash or under the wrong puzzle, adds the official competition
+times, drops the rest, and adds a `site_info` table saying which release and
+commit it was built from.
 
 Usage:
     python3 scripts/build_dashboard_db.py benchmarks.db docs/dashboard/benchmarks.db \
@@ -24,6 +25,8 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+
+from correct_results import correct_results
 
 # Metadata tables, and the column holding the instance hash.
 INSTANCE_TABLES = {
@@ -128,6 +131,7 @@ def build(source: Path, target: Path, release: str, commit: str) -> None:
         if not conn.execute("SELECT EXISTS (SELECT 1 FROM results)").fetchone()[0]:
             raise ValueError(f"{source} has no results")
         print(f"{add_runs(conn)} runs added from {RUNS_DIR.name}/")
+        print(f"{correct_results(conn)} results moved to the right puzzle")
         fixed = repair_hashes(conn) if "instance_files" in tables else 0
         if "competition_best" in tables:
             add_competition_times(conn)

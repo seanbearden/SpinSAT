@@ -25,6 +25,7 @@ import benchmark_suite
 import build_dashboard_db
 import cloud_benchmark
 import compare_restart_modes
+import correct_results
 import download_competition_instances
 import import_competition_data
 import init_benchmarks_db
@@ -152,6 +153,18 @@ class NamesTest(DatabaseCase):
         self.assertEqual(
             {row[0] for row in self.rows("SELECT instance_hash FROM results")}, {H1, H3, shared}
         )
+
+    def test_a_correction_moves_only_the_listed_row_and_only_once(self):
+        listed = self.dir / "corrections.csv"
+        listed.write_text(
+            "run_id,time_s,recorded_hash,correct_hash\n"
+            f"r,1.0,{H1},{H2}\n"  # the wrong row
+            f"r,9.0,{H2},{H3}\n"  # same run and puzzle, another time: not this row
+        )
+        with mock.patch.object(correct_results, "CORRECTIONS", listed):
+            self.assertEqual(correct_results.correct_results(self.conn), 1)
+            self.assertEqual(correct_results.correct_results(self.conn), 0)
+        self.assertEqual(self.rows("SELECT instance_hash, time_s FROM results"), [(H2, 1.0)])
 
 
 class TimingTest(unittest.TestCase):
