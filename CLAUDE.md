@@ -98,7 +98,7 @@ Six integration methods available via `-m <name>`:
 - **Competition track**: Experimental (no UNSAT proof certificates required)
 - **Integration methods**: Euler, Trapezoid, RK4, BS3 (Bogacki-Shampine), Strang splitting — hand-written, no external ODE library
 - **Generalized to k-SAT**: Not limited to 3-SAT; clause width detected from DIMACS input
-- **CNF preprocessing**: 6-technique pipeline (unit propagation, pure literal elimination, subsumption, self-subsuming resolution, BVE, failed literal probing) runs before ODE integration. Disable with `--no-preprocess`.
+- **CNF preprocessing**: 6-technique pipeline (unit propagation, pure literal elimination, subsumption, self-subsuming resolution, BVE, failed literal probing) runs before ODE integration. Disable with `--no-preprocess`. The formula it returns (which clauses, in which order) decides every step count, so a faster pass must return the same formula: `src/preprocess_reference.rs` is the v0.5.20 code, kept for the tests, which compare the two. Details and timings: `docs/preprocessing.md`.
 
 ### Shared Benchmarks
 

@@ -2,9 +2,21 @@
 //!
 //! Each eliminated variable and clause saves continuous integration cost across
 //! all timesteps, so preprocessing provides outsized benefit for DMM solvers.
+//!
+//! Every pass finds the clauses it may touch through occurrence lists (the
+//! clauses each literal is in) and not by walking all clauses, so the time
+//! grows with the formula and not with its square. The result is exactly that
+//! of the walk-everything passes of v0.5.20, which the tests keep as
+//! `preprocess_reference.rs` and compare against: the same clauses in the same
+//! order, the same eliminations and the same counts. The integration starts
+//! from this formula, so a different order here would change every step count.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
+
+#[cfg(test)]
+#[path = "preprocess_reference.rs"]
+mod reference;
 
 /// Result of preprocessing: a reduced formula plus the mapping to recover
 /// the full assignment from the reduced solution.
@@ -114,10 +126,11 @@ pub fn preprocess_with_deadline(
     clauses: Vec<Vec<i32>>,
     deadline: Option<Instant>,
 ) -> PreprocessResult {
-    /// Skip ALL preprocessing for extremely large instances where even
-    /// unit propagation is too slow (assign_var is O(clauses) per assignment).
-    /// Threshold: 100K clauses. Unit prop + pure literal each scan all clauses
-    /// per assignment, so instances above this take seconds just in Phase 1.
+    /// Instances above 100K clauses are not preprocessed at all. The limit
+    /// dates from passes that walked every clause for each assignment. They
+    /// no longer do, but the limit stays: lifting it would change the formula,
+    /// and with it every step count, for the instances above it. The same
+    /// holds for the 50K limits in `run_passes`.
     const MAX_CLAUSES_FOR_PREPROCESS: usize = 100_000;
 
     preprocess_limited(num_vars, clauses, deadline, MAX_CLAUSES_FOR_PREPROCESS)
@@ -130,7 +143,7 @@ fn preprocess_limited(
     max_clauses: usize,
 ) -> PreprocessResult {
     if clauses.len() > max_clauses {
-        // Formula too large for linear-scan preprocessing. Return as-is.
+        // Above the limit: return the formula as it is.
         let var_map: Vec<usize> = (1..=num_vars).collect();
         return PreprocessResult {
             clauses,
@@ -183,10 +196,23 @@ struct PreprocessState {
     stats: PreprocessStats,
     /// Stop starting new work after this instant.
     deadline: Option<Instant>,
+    /// For each literal (see `slot`), the clauses it is in, in rising order.
+    /// A clause that has since been deleted or has lost the literal stays
+    /// listed, so every use checks the clause itself.
+    occ: Vec<Vec<usize>>,
+    /// Every active clause with at most one literal, and possibly some that
+    /// have been deleted since.
+    short: BTreeSet<usize>,
     #[cfg(test)]
     operations: usize,
     #[cfg(test)]
     expire_after: usize,
+}
+
+/// Index of a literal in `PreprocessState::occ`.
+#[inline]
+fn slot(lit: i32) -> usize {
+    2 * lit.unsigned_abs() as usize + usize::from(lit < 0)
 }
 
 impl PreprocessState {
@@ -207,18 +233,47 @@ impl PreprocessState {
             })
             .map(Some)
             .collect();
-        PreprocessState {
+        let mut state = PreprocessState {
             num_vars,
             clauses,
             assigned: HashMap::new(),
             bve_stack: Vec::new(),
             stats,
             deadline: None,
+            occ: Vec::new(),
+            short: BTreeSet::new(),
             #[cfg(test)]
             operations: 0,
             #[cfg(test)]
             expire_after: usize::MAX,
+        };
+        for i in 0..state.clauses.len() {
+            state.list_clause(i);
         }
+        state
+    }
+
+    /// Enter clause `i`, the newest, in the occurrence lists and in `short`.
+    fn list_clause(&mut self, i: usize) {
+        let Some(lits) = &self.clauses[i] else { return };
+        for &lit in lits {
+            let s = slot(lit);
+            if s >= self.occ.len() {
+                self.occ.resize_with(s + 1, Vec::new);
+            }
+            // A literal written twice in the clause is listed once.
+            if self.occ[s].last() != Some(&i) {
+                self.occ[s].push(i);
+            }
+        }
+        if lits.len() <= 1 {
+            self.short.insert(i);
+        }
+    }
+
+    /// The clauses that may hold `lit`, in rising order.
+    fn listed(&self, lit: i32) -> &[usize] {
+        self.occ.get(slot(lit)).map_or(&[], Vec::as_slice)
     }
 
     /// True once the deadline has passed. Records that work was skipped.
@@ -261,15 +316,22 @@ impl PreprocessState {
         let true_lit = if value { var as i32 } else { -(var as i32) };
         let false_lit = -true_lit;
 
-        for clause in self.clauses.iter_mut() {
-            if let Some(lits) = clause {
-                if lits.contains(&true_lit) {
-                    // Clause satisfied — remove it
-                    *clause = None;
-                    self.stats.clauses_eliminated += 1;
-                } else {
-                    // Remove the false literal
-                    lits.retain(|&l| l != false_lit);
+        // Clause satisfied — remove it
+        for k in 0..self.listed(true_lit).len() {
+            let i = self.listed(true_lit)[k];
+            if self.clauses[i].as_ref().is_some_and(|lits| lits.contains(&true_lit)) {
+                self.clauses[i] = None;
+                self.stats.clauses_eliminated += 1;
+            }
+        }
+        // Remove the false literal from the clauses that are left
+        for k in 0..self.listed(false_lit).len() {
+            let i = self.listed(false_lit)[k];
+            if let Some(lits) = &mut self.clauses[i] {
+                let before = lits.len();
+                lits.retain(|&l| l != false_lit);
+                if lits.len() < before && lits.len() <= 1 {
+                    self.short.insert(i);
                 }
             }
         }
@@ -284,22 +346,35 @@ impl PreprocessState {
             if self.expired() {
                 return changed;
             }
+            // The first clause, in clause order, that is a unit on an
+            // unassigned variable or is empty. Only clauses in `short` can be.
             let mut unit = None;
-            for clause in self.clauses.iter() {
-                if let Some(lits) = clause {
-                    if lits.len() == 1 {
-                        let lit = lits[0];
+            let mut deleted = Vec::new();
+            let mut empty = false;
+            for &i in &self.short {
+                match self.clauses[i].as_deref() {
+                    None => deleted.push(i),
+                    Some(&[lit]) => {
                         let var = lit.unsigned_abs() as usize;
                         if !self.assigned.contains_key(&var) {
                             unit = Some((var, lit > 0));
                             break;
                         }
-                    } else if lits.is_empty() {
+                    }
+                    Some([]) => {
                         // Empty clause = UNSAT. We can't handle this in DMM preprocessing,
                         // so just stop propagating.
-                        return changed;
+                        empty = true;
+                        break;
                     }
+                    Some(_) => {}
                 }
+            }
+            for i in deleted {
+                self.short.remove(&i);
+            }
+            if empty {
+                return changed;
             }
 
             match unit {
@@ -318,8 +393,11 @@ impl PreprocessState {
     /// assign it to satisfy all those clauses.
     /// Returns true if any assignment was made.
     fn pure_literal_eliminate(&mut self) -> bool {
-        let mut pos = HashSet::new();
-        let mut neg = HashSet::new();
+        // The variables found here are all assigned, in rising order. Any
+        // order gives the same formula: assigning one of them only deletes
+        // clauses, which cannot give another of them its other sign back.
+        let mut pos = BTreeSet::new();
+        let mut neg = BTreeSet::new();
 
         for clause in self.clauses.iter() {
             if let Some(lits) = clause {
@@ -367,7 +445,7 @@ impl PreprocessState {
     }
 
     /// Subsumption elimination: if clause A is a subset of clause B, remove B.
-    /// Skipped when active clause count exceeds threshold (O(n²) worst case).
+    /// Skipped when the active clause count exceeds `max_clauses`.
     fn subsumption_eliminate(&mut self, max_clauses: usize) {
         let n = self.clauses.len();
 
@@ -377,41 +455,47 @@ impl PreprocessState {
             .collect();
 
         if indices.len() > max_clauses {
-            return; // Skip — too many clauses for O(n²) pairwise check
+            return; // Skip: over the limit
         }
 
         indices.sort_by_key(|&i| self.clauses[i].as_ref().unwrap().len());
 
-        // For each pair, check if shorter subsumes longer
-        let mut removed = HashSet::new();
+        // Where each clause stands in that order: A may remove only clauses after it.
+        let mut place = vec![usize::MAX; n];
+        for (at, &i) in indices.iter().enumerate() {
+            place[i] = at;
+        }
+
+        // For each clause A, remove the later clauses it subsumes. This pass
+        // deletes clauses and changes none, so a clause is deleted exactly
+        // when this pass removed it.
         for i in 0..indices.len() {
             if self.expired() {
                 return;
             }
             let idx_a = indices[i];
-            if removed.contains(&idx_a) {
+            let Some(clause_a) = self.clauses[idx_a].clone() else {
                 continue;
-            }
-            let clause_a: Vec<i32> = self.clauses[idx_a].as_ref().unwrap().clone();
-            let set_a: HashSet<i32> = clause_a.iter().copied().collect();
+            };
 
-            for j in (i + 1)..indices.len() {
-                let idx_b = indices[j];
-                if removed.contains(&idx_b) {
+            // A clause that A subsumes holds every literal of A, so it is
+            // listed under A's rarest literal. The empty clause subsumes all.
+            let rarest = clause_a.iter().copied().min_by_key(|&lit| self.listed(lit).len());
+            let candidates: Vec<usize> = match rarest {
+                Some(lit) => self.listed(lit).to_vec(),
+                None => indices[i + 1..].to_vec(),
+            };
+            for idx_b in candidates {
+                if place[idx_b] == usize::MAX || place[idx_b] <= i {
                     continue;
                 }
-                let clause_b = self.clauses[idx_b].as_ref().unwrap();
-
-                // A can only subsume B if |A| <= |B|
-                if clause_a.len() > clause_b.len() {
+                let Some(clause_b) = &self.clauses[idx_b] else {
                     continue;
-                }
-
-                if set_a.iter().all(|lit| clause_b.contains(lit)) {
+                };
+                if clause_a.iter().all(|lit| clause_b.contains(lit)) {
                     self.clauses[idx_b] = None;
                     self.stats.subsumptions += 1;
                     self.stats.clauses_eliminated += 1;
-                    removed.insert(idx_b);
                 }
             }
         }
@@ -419,7 +503,7 @@ impl PreprocessState {
 
     /// Self-subsuming resolution: if resolving clause A with clause B produces
     /// a clause that subsumes B, strengthen B by removing the resolved literal.
-    /// Skipped when active clause count exceeds threshold (O(n²) per iteration).
+    /// Skipped when the active clause count exceeds `max_clauses`.
     fn self_subsuming_resolve(&mut self, max_clauses: usize) {
         let n = self.clauses.len();
         let active = self.clauses.iter().filter(|c| c.is_some()).count();
@@ -428,6 +512,7 @@ impl PreprocessState {
         }
 
         let mut changed = true;
+        let mut candidates: Vec<usize> = Vec::new();
 
         while changed {
             changed = false;
@@ -440,21 +525,39 @@ impl PreprocessState {
                     None => continue,
                 };
 
-                for j in 0..n {
+                // A clause B that A strengthens holds every literal of A, one
+                // of them negated. So B is listed under one sign or the other
+                // of whichever literal of A has the fewest such clauses.
+                let Some(rarest) = clause_a
+                    .iter()
+                    .copied()
+                    .min_by_key(|&lit| self.listed(lit).len() + self.listed(-lit).len())
+                else {
+                    continue; // the empty clause strengthens nothing
+                };
+                candidates.clear();
+                candidates.extend_from_slice(self.listed(rarest));
+                candidates.extend_from_slice(self.listed(-rarest));
+                candidates.sort_unstable();
+                candidates.dedup();
+
+                for &j in &candidates {
                     if i == j {
                         continue;
                     }
-                    let clause_b = match &self.clauses[j] {
-                        Some(c) => c.clone(),
-                        None => continue,
+                    let Some(clause_b) = &self.clauses[j] else {
+                        continue;
                     };
 
                     // Find if there's exactly one literal l in A where -l is in B,
                     // and all other literals of A are in B.
-                    if let Some(resolved_lit) = self.find_self_subsumption(&clause_a, &clause_b) {
+                    if let Some(resolved_lit) = self.find_self_subsumption(&clause_a, clause_b) {
                         // Strengthen B by removing -resolved_lit
                         if let Some(ref mut lits) = self.clauses[j] {
                             lits.retain(|&l| l != -resolved_lit);
+                            if lits.len() <= 1 {
+                                self.short.insert(j);
+                            }
                             self.stats.self_subsumptions += 1;
                             changed = true;
                         }
@@ -541,22 +644,16 @@ impl PreprocessState {
             let pos_lit = var as i32;
             let neg_lit = -(var as i32);
 
-            // Collect clause indices containing this variable
-            let pos_clauses: Vec<usize> = self.clauses.iter().enumerate()
-                .filter_map(|(i, c)| {
-                    c.as_ref().and_then(|lits| {
-                        if lits.contains(&pos_lit) { Some(i) } else { None }
-                    })
-                })
-                .collect();
-
-            let neg_clauses: Vec<usize> = self.clauses.iter().enumerate()
-                .filter_map(|(i, c)| {
-                    c.as_ref().and_then(|lits| {
-                        if lits.contains(&neg_lit) { Some(i) } else { None }
-                    })
-                })
-                .collect();
+            // Collect clause indices containing this variable, in clause order
+            let holding = |lit: i32| -> Vec<usize> {
+                self.listed(lit)
+                    .iter()
+                    .copied()
+                    .filter(|&i| self.clauses[i].as_ref().is_some_and(|lits| lits.contains(&lit)))
+                    .collect()
+            };
+            let pos_clauses = holding(pos_lit);
+            let neg_clauses = holding(neg_lit);
 
             if pos_clauses.is_empty() || neg_clauses.is_empty() {
                 // Pure literal — should have been caught already, but handle anyway
@@ -637,6 +734,7 @@ impl PreprocessState {
                 // Add resolvents
                 for r in resolvents {
                     self.clauses.push(Some(r));
+                    self.list_clause(self.clauses.len() - 1);
                 }
 
                 self.stats.bve_eliminations += 1;
@@ -662,8 +760,9 @@ impl PreprocessState {
     /// assignment of another variable, that assignment is implied.
     /// If one polarity leads to a conflict, the other polarity is forced.
     ///
-    /// Skipped when clause count exceeds threshold — each probe runs unit
-    /// propagation on a copy, so cost is O(vars × clauses).
+    /// Skipped when the active clause count exceeds `max_clauses`. A probe
+    /// costs what its propagation touches, so a formula in which every
+    /// assignment forces many others can still take long; the deadline covers that.
     fn failed_literal_probe(&mut self, max_clauses: usize) {
         let active_clauses = self.clauses.iter().filter(|c| c.is_some()).count();
         if active_clauses > max_clauses {
@@ -704,7 +803,9 @@ impl PreprocessState {
                 }
                 (ProbeResult::Forced(pos_implied), ProbeResult::Forced(neg_implied)) => {
                     // Find common forced assignments
-                    for (&ivar, &ival) in &pos_implied {
+                    let mut pos_implied: Vec<(usize, bool)> = pos_implied.into_iter().collect();
+                    pos_implied.sort_unstable();
+                    for (ivar, ival) in pos_implied {
                         if neg_implied.get(&ivar) == Some(&ival) {
                             if !self.assigned.contains_key(&ivar) {
                                 self.assign_var(ivar, ival);
@@ -717,10 +818,15 @@ impl PreprocessState {
         }
     }
 
-    /// Simulate assigning a variable and running unit propagation on a snapshot.
+    /// What unit propagation gives after assigning a variable, on the formula
+    /// as it stands and without changing it: a conflict, or every assignment
+    /// that follows (the variable's own included).
+    ///
+    /// The clauses that an assignment can make unit or empty are the ones
+    /// holding its false literal. The order in which the forced assignments
+    /// are taken differs from a walk over all clauses, and the result does
+    /// not: propagation reaches the same set, or a conflict, in any order.
     fn probe_assignment(&self, var: usize, value: bool) -> ProbeResult {
-        // Clone current clauses for simulation
-        let mut sim_clauses: Vec<Option<Vec<i32>>> = self.clauses.clone();
         let mut sim_assigned: HashMap<usize, bool> = HashMap::new();
         let mut queue: Vec<(usize, bool)> = vec![(var, value)];
 
@@ -731,26 +837,44 @@ impl PreprocessState {
                 }
                 continue;
             }
+            // Clauses that were unit or empty before the probe take part from
+            // the first assignment on.
+            let first = sim_assigned.is_empty();
             sim_assigned.insert(v, val);
 
             let true_lit = if val { v as i32 } else { -(v as i32) };
             let false_lit = -true_lit;
 
-            for clause in sim_clauses.iter_mut() {
-                if let Some(lits) = clause {
-                    if lits.contains(&true_lit) {
-                        *clause = None;
-                    } else {
-                        lits.retain(|&l| l != false_lit);
-                        if lits.is_empty() {
-                            return ProbeResult::Conflict;
+            let before = if first { Some(self.short.iter()) } else { None };
+            for &i in before.into_iter().flatten().chain(self.listed(false_lit)) {
+                let Some(lits) = &self.clauses[i] else {
+                    continue;
+                };
+                // What is left of the clause under the assignments so far.
+                let mut satisfied = false;
+                let mut open = 0;
+                let mut last_open = 0;
+                for &lit in lits {
+                    match sim_assigned.get(&(lit.unsigned_abs() as usize)) {
+                        Some(&is_true) if is_true == (lit > 0) => {
+                            satisfied = true;
+                            break;
                         }
-                        if lits.len() == 1 {
-                            let unit_lit = lits[0];
-                            let unit_var = unit_lit.unsigned_abs() as usize;
-                            queue.push((unit_var, unit_lit > 0));
+                        Some(_) => {}
+                        None => {
+                            open += 1;
+                            last_open = lit;
                         }
                     }
+                }
+                if satisfied {
+                    continue;
+                }
+                if open == 0 {
+                    return ProbeResult::Conflict;
+                }
+                if open == 1 {
+                    queue.push((last_open.unsigned_abs() as usize, last_open > 0));
                 }
             }
         }
@@ -1884,5 +2008,242 @@ mod tests {
         let clauses = vec![vec![1, -1]];
         check_pipeline("bounded_variable_eliminate", 1, &clauses).unwrap();
         assert_all_pipelines(1, &clauses);
+    }
+
+    // ========================================================================
+    // The passes against the walk-everything passes of v0.5.20
+    // (`preprocess_reference.rs`): same clauses in the same places, same
+    // assignments, same eliminations, same counts, same number of deadline
+    // polls. The integration starts from the formula these passes leave, so
+    // anything less than equality would change step counts.
+    // ========================================================================
+
+    trait Pipeline {
+        fn pipeline(&mut self);
+    }
+    impl Pipeline for PreprocessState {
+        fn pipeline(&mut self) {
+            run_passes(self)
+        }
+    }
+    impl Pipeline for reference::PreprocessState {
+        fn pipeline(&mut self) {
+            reference::run_passes(self)
+        }
+    }
+
+    /// The occurrence lists and `short` must cover every active clause.
+    fn assert_lists_cover(state: &PreprocessState, what: &str) {
+        for (i, clause) in state.clauses.iter().enumerate() {
+            let Some(lits) = clause else { continue };
+            assert!(lits.len() > 1 || state.short.contains(&i), "{what}: short clause {i} is not listed");
+            for &lit in lits {
+                assert!(state.listed(lit).contains(&i), "{what}: clause {i} is not listed under {lit}");
+            }
+        }
+        for list in &state.occ {
+            assert!(list.windows(2).all(|w| w[0] < w[1]), "{what}: a list is out of order");
+        }
+    }
+
+    /// Run the same passes on a new state and on a reference state, stopping
+    /// both at the same poll, and require the same state and the same result.
+    macro_rules! assert_same_as_reference {
+        ($what:expr, $n:expr, $clauses:expr, $expire:expr, |$s:ident| $passes:block) => {{
+            let what: String = $what;
+            let mut $s = PreprocessState::new($n, $clauses.clone());
+            $s.expire_after = $expire;
+            $passes
+            let new = $s;
+            let mut $s = reference::PreprocessState::new($n, $clauses.clone());
+            $s.expire_after = $expire;
+            $passes
+            let old = $s;
+
+            assert_lists_cover(&new, &what);
+            assert_eq!(new.clauses, old.clauses, "{what}: clauses");
+            assert_eq!(new.assigned, old.assigned, "{what}: assignments");
+            assert_eq!(new.operations, old.operations, "{what}: polls");
+            let polls = new.operations;
+            let (new, old) = (new.finalize(), old.finalize());
+            assert_eq!(new.clauses, old.clauses, "{what}: final clauses");
+            assert_eq!(new.num_vars, old.num_vars, "{what}: variables");
+            assert_eq!(new.var_map, old.var_map, "{what}: variable map");
+            let sorted = |fixed: &[(usize, bool)]| {
+                let mut fixed = fixed.to_vec();
+                fixed.sort_unstable();
+                fixed
+            };
+            assert_eq!(sorted(&new.fixed_vars), sorted(&old.fixed_vars), "{what}: fixed variables");
+            let stack = |r: &PreprocessResult| -> Vec<(usize, Vec<Vec<i32>>)> {
+                r.bve_stack.iter().map(|e| (e.var, e.original_clauses.clone())).collect()
+            };
+            assert_eq!(stack(&new), stack(&old), "{what}: eliminations");
+            assert_eq!(format!("{:?}", new.stats), format!("{:?}", old.stats), "{what}: counts");
+            polls
+        }};
+    }
+
+    /// Every pass alone, the pipeline, and the passes in orders the pipeline
+    /// never uses. With `sweep`, the passes whose order of work is fixed are
+    /// also stopped at every poll.
+    fn assert_matches_reference(name: &str, n: usize, clauses: &[Vec<i32>], sweep: bool) {
+        let clauses = clauses.to_vec();
+        let never = usize::MAX;
+        let w = |pass: &str| format!("{name}, {pass}");
+        assert_same_as_reference!(w("pipeline"), n, clauses, never, |s| { s.pipeline(); });
+        assert_same_as_reference!(w("core"), n, clauses, never, |s| { s.core_reductions(); });
+        assert_same_as_reference!(w("pure literals"), n, clauses, never, |s| { s.pure_literal_eliminate(); });
+        assert_same_as_reference!(w("elimination, 2 pairs"), n, clauses, never, |s| { s.bounded_variable_eliminate(2); });
+        assert_same_as_reference!(w("backwards"), n, clauses, never, |s| {
+            s.failed_literal_probe(50_000);
+            s.bounded_variable_eliminate(1000);
+            s.self_subsuming_resolve(50_000);
+            s.subsumption_eliminate(50_000);
+            s.core_reductions();
+        });
+        assert_same_as_reference!(w("mixed"), n, clauses, never, |s| {
+            s.bounded_variable_eliminate(4);
+            s.failed_literal_probe(50_000);
+            s.self_subsuming_resolve(50_000);
+            s.bounded_variable_eliminate(1000);
+            s.failed_literal_probe(50_000);
+            s.subsumption_eliminate(50_000);
+            s.unit_propagate();
+            s.failed_literal_probe(50_000);
+        });
+
+        // In these four the reference does its work in a fixed order, so the
+        // two must agree at every poll. (It assigns pure literals in the
+        // order of a hash set, which changes from run to run.)
+        let stops = |pass: &str, k: usize| -> usize {
+            match pass {
+                "units" => assert_same_as_reference!(w(pass), n, clauses, k, |s| { s.unit_propagate(); }),
+                "subsumption" => {
+                    assert_same_as_reference!(w(pass), n, clauses, k, |s| { s.subsumption_eliminate(50_000); })
+                }
+                "strengthening" => {
+                    assert_same_as_reference!(w(pass), n, clauses, k, |s| { s.self_subsuming_resolve(50_000); })
+                }
+                "elimination" => {
+                    assert_same_as_reference!(w(pass), n, clauses, k, |s| { s.bounded_variable_eliminate(1000); })
+                }
+                _ => assert_same_as_reference!(w(pass), n, clauses, k, |s| { s.failed_literal_probe(50_000); }),
+            }
+        };
+        for pass in ["units", "subsumption", "strengthening", "elimination", "probing"] {
+            let polls = stops(pass, never);
+            if sweep {
+                for k in 0..polls.min(40) {
+                    stops(pass, k);
+                }
+            }
+        }
+    }
+
+    /// Larger than `random_formula`: 2- and 3-literal clauses at a given
+    /// ratio, some units, some repeated clauses.
+    fn mixed_formula(seed: u64, num_vars: usize, ratio: f64, share_of_pairs: u64) -> Vec<Vec<i32>> {
+        let mut rng = TestRng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        for _ in 0..8 {
+            rng.next();
+        }
+        let num_clauses = (num_vars as f64 * ratio) as usize;
+        let mut clauses: Vec<Vec<i32>> = Vec::new();
+        while clauses.len() < num_clauses {
+            if !clauses.is_empty() && rng.next_range(40) == 0 {
+                let mut copy = clauses[rng.next_range(clauses.len() as u64) as usize].clone();
+                if rng.next() & 1 == 0 {
+                    // A longer clause that the original subsumes.
+                    copy.push(1 + rng.next_range(num_vars as u64) as i32);
+                }
+                clauses.push(copy);
+                continue;
+            }
+            let width = if rng.next_range(200) == 0 {
+                1
+            } else if rng.next_range(100) < share_of_pairs {
+                2
+            } else {
+                3
+            };
+            clauses.push(
+                (0..width)
+                    .map(|_| {
+                        let var = 1 + rng.next_range(num_vars as u64) as i32;
+                        if rng.next() & 1 == 0 { var } else { -var }
+                    })
+                    .collect(),
+            );
+        }
+        clauses
+    }
+
+    #[test]
+    fn small_formulas_match_the_reference_at_every_poll() {
+        // Duplicate literals, tautologies, units, repeated clauses, 1 to 14 variables.
+        for seed in 0..500 {
+            let (n, clauses) = random_formula(seed);
+            assert_matches_reference(&format!("small formula {seed}"), n, &clauses, seed % 4 == 0);
+        }
+    }
+
+    #[test]
+    fn odd_formulas_match_the_reference() {
+        let cases: Vec<(usize, Vec<Vec<i32>>)> = vec![
+            (0, vec![]),
+            (1, vec![vec![]]),
+            (3, vec![vec![], vec![1], vec![-1, 2], vec![2, 3]]),
+            (3, vec![vec![1], vec![], vec![-1, 2], vec![]]),
+            (2, vec![vec![1], vec![-1], vec![2]]),
+            (2, vec![vec![1, 1], vec![-1, -1], vec![1, 2]]),
+            (3, vec![vec![1, 1, 2], vec![-1, 2], vec![-2, 3, 3], vec![-3]]),
+            (2, vec![vec![1, -1], vec![1], vec![2, -2, 1]]),
+            (4, vec![vec![1, 2], vec![1, 2], vec![1, 2, 3], vec![-1, 2], vec![-2, 4], vec![-4, -2]]),
+            // A unit and an empty clause that probing meets as they are.
+            (4, vec![vec![3], vec![1, 2], vec![-3, 4], vec![-4, -1], vec![-2, -1]]),
+            (4, vec![vec![1, 2], vec![-1, 2], vec![-2, 3], vec![-2, -3], vec![4]]),
+            // Variable 5 is in the header and in no clause.
+            (5, vec![vec![1, 2, 3], vec![-1, -2], vec![-3, 4], vec![3, -4]]),
+        ];
+        for (at, (n, clauses)) in cases.iter().enumerate() {
+            assert_matches_reference(&format!("odd formula {at}"), *n, clauses, true);
+        }
+        // Exactly one of each group of five, in a ring: at-most-one pairs
+        // give the strengthening and elimination passes much to do.
+        let mut ring: Vec<Vec<i32>> = Vec::new();
+        for group in 0..8i32 {
+            let vars: Vec<i32> = (1..=5).map(|k| group * 5 + k).collect();
+            ring.push(vars.clone());
+            for a in 0..5 {
+                for b in a + 1..5 {
+                    ring.push(vec![-vars[a], -vars[b]]);
+                }
+            }
+            ring.push(vec![-vars[0], ((group + 1) % 8) * 5 + 2]);
+            ring.push(vec![vars[4], vars[0], -(((group + 3) % 8) * 5 + 1)]);
+        }
+        assert_matches_reference("ring of exactly-one groups", 40, &ring, true);
+    }
+
+    #[test]
+    fn larger_formulas_match_the_reference() {
+        let mut seed = 0;
+        for num_vars in [20, 45, 80] {
+            for ratio in [1.2, 2.0, 3.0, 4.3, 6.0] {
+                for share_of_pairs in [0, 30, 70, 100] {
+                    seed += 1;
+                    let clauses = mixed_formula(seed, num_vars, ratio, share_of_pairs);
+                    let name = format!("{num_vars} variables, ratio {ratio}, {share_of_pairs}% pairs");
+                    assert_matches_reference(&name, num_vars, &clauses, false);
+                }
+            }
+        }
+        // The kind the solver is run on: planted 3-SAT at ratio 4.3.
+        for seed in 1..=2 {
+            let (clauses, _) = generate_planted_sat(200, 860, 3, seed);
+            let never = usize::MAX;
+            assert_same_as_reference!(format!("planted {seed}"), 200, clauses, never, |s| { s.pipeline(); });
+        }
     }
 }
