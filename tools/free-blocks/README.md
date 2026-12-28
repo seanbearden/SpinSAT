@@ -3,7 +3,7 @@
 Rows behind "Summing free blocks at once" in `docs/kernels.md` (2026-12-28,
 cloud container, Intel Xeon at 2.30 GHz, family 6, model 167, 4 virtual CPUs).
 
-* `duel.rs`: links v0.5.20 and the current solver and lets them take turns on
+* `duel.rs`: links the solver from before this change and the current one and lets them take turns on
   one formula. `duel <file.cnf> <turns>` prints one JSON row: CPU microseconds
   per Euler step of each, and the median and quartiles over the turns of
   old / new. It stops if the two states differ in any bit at the end.
@@ -18,7 +18,7 @@ cloud container, Intel Xeon at 2.30 GHz, family 6, model 167, 4 virtual CPUs).
   too noisy to use.
 
 To build `duel.rs`, make a crate with it as `src/main.rs`, a copy of the
-v0.5.20 tree (main at `fede32b`) with its package renamed to `spinsat_old`,
+old tree (main at `fede32b`, the kernels of v0.5.21) with its package renamed to `spinsat_old`,
 and:
 
 ```toml

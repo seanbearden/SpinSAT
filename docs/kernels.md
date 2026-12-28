@@ -152,9 +152,9 @@ On large formulas the gain is smaller, because memory traffic dominates: at
 clause with AVX-512 and 51 ns with the scalar kernel. v0.5.15 was not timed at
 that size.
 
-### Summing free blocks at once (after v0.5.20)
+### Summing free blocks at once (after v0.5.21)
 
-Until v0.5.20 "by clause" always added one clause after another, and with
+Up to v0.5.21 "by clause" always added one clause after another, and with
 AVX-512 every formula above 32,768 literals (about 2,500 variables at ratio
 4.3) was summed that way. Adding a free block's terms at once moves no bit and
 makes AVX-512 steps 1.3 to 1.5 times faster at 3,000 to 50,000 variables.
