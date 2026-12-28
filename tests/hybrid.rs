@@ -168,3 +168,97 @@ fn spinsat_cap_hands_the_core_to_kissat() {
     assert!(out.contains("answer from kissat"), "{out}");
     assert_eq!(code, 20, "{out}");
 }
+
+/// A stand-in BP that prints a wrong model is refused, and one that prints nothing
+/// falls through to the portfolio.
+#[test]
+fn bp_stage_model_is_checked_and_failure_falls_through() {
+    let d = tempfile::tempdir().unwrap();
+    let cnf = random_cnf(d.path());
+    let all_false: String = (1..=60).map(|v| format!(" -{v}")).collect();
+    let bp_wrong = script(
+        d.path(),
+        "bp_wrong",
+        &format!("echo 'file{all_false}' > \"$DUMP\""),
+    );
+    let bp_none = script(d.path(), "bp_none", "exit 0");
+    let spinsat = script(d.path(), "spinsat", "sleep 30");
+    let kissat = script(
+        d.path(),
+        "kissat",
+        "sleep 1; echo 's UNSATISFIABLE'; exit 20",
+    );
+    for bp in [&bp_wrong, &bp_none] {
+        let (out, code) = run(&[
+            "--quantum-ms",
+            "50",
+            "--bp",
+            bp.to_str().unwrap(),
+            "--kissat",
+            kissat.to_str().unwrap(),
+            "--spinsat",
+            spinsat.to_str().unwrap(),
+            cnf.to_str().unwrap(),
+        ]);
+        assert!(!out.contains("answer from belief propagation"), "{out}");
+        assert!(out.contains("answer from kissat"), "{out}");
+        assert_eq!(code, 20, "{out}");
+    }
+}
+
+#[test]
+fn bp_stage_answers_with_a_checked_model_and_respects_its_cap() {
+    let d = tempfile::tempdir().unwrap();
+    // A random formula in which every clause keeps at least one positive literal,
+    // so all-true satisfies it and the degrees stay random-like.
+    let text = fs::read_to_string(random_cnf(d.path())).unwrap();
+    let mut cnf = String::new();
+    for line in text.lines() {
+        if line.starts_with('p') {
+            cnf.push_str(line);
+            cnf.push('\n');
+            continue;
+        }
+        let mut lits: Vec<i64> = line
+            .split_whitespace()
+            .map(|t| t.parse().unwrap())
+            .collect();
+        if lits[..3].iter().all(|&l| l < 0) {
+            lits[0] = -lits[0];
+        }
+        cnf.push_str(&format!("{} {} {} 0\n", lits[0], lits[1], lits[2]));
+    }
+    let path = d.path().join("easy.cnf");
+    fs::write(&path, cnf).unwrap();
+    let all_true: String = (1..=60).map(|v| format!(" {v}")).collect();
+    let bp = script(
+        d.path(),
+        "bp",
+        &format!("echo 'file{all_true}' > \"$DUMP\""),
+    );
+    let slow_bp = script(d.path(), "slow_bp", "sleep 30");
+    let kissat = script(d.path(), "kissat", "echo 's UNKNOWN'; exit 0");
+    let spinsat = script(d.path(), "spinsat", "sleep 30");
+    let base = [
+        "--kissat",
+        kissat.to_str().unwrap(),
+        "--spinsat",
+        spinsat.to_str().unwrap(),
+    ];
+    let route = run(&["--route-only", path.to_str().unwrap()]).0;
+    assert!(route.contains("RandomLike"), "{route}");
+    let mut args = vec!["--bp", bp.to_str().unwrap()];
+    args.extend(base);
+    args.push(path.to_str().unwrap());
+    let (out, code) = run(&args);
+    assert!(out.contains("answer from belief propagation"), "{out}");
+    assert_eq!(code, 10, "{out}");
+
+    let start = std::time::Instant::now();
+    let mut args = vec!["--bp", slow_bp.to_str().unwrap(), "--bp-cap", "0.2"];
+    args.extend(base);
+    args.push(path.to_str().unwrap());
+    let (out, _) = run(&args);
+    assert!(out.contains("belief propagation used its"), "{out}");
+    assert!(start.elapsed().as_secs() < 10);
+}

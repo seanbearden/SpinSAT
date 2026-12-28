@@ -36,6 +36,9 @@
 //!   --spinsat-cap <secs>  Stop SpinSAT after this much of its own CPU time, then Kissat
 //!                         runs alone (default: no cap). Bounds the lane's cost on
 //!                         unsatisfiable formulas.
+//!   --bp <path>           Belief-propagation + WalkSAT stage (tools/bp/bp5), run first on
+//!                         routed 3-SAT formulas; off unless given
+//!   --bp-cap <secs>       Time limit of that stage (default 10)
 //!   --route-only          Print the router's decision and exit
 
 use std::env;
@@ -61,6 +64,8 @@ struct Opts {
     kissat_args: Vec<String>,
     timeout: u64,
     cap: Option<Duration>,
+    bp: Option<PathBuf>,
+    bp_cap: Duration,
     route_only: bool,
     cnf: String,
     proof: Option<String>,
@@ -85,6 +90,8 @@ fn parse_args() -> Result<Opts, String> {
         kissat_args: Vec::new(),
         timeout: 5000,
         cap: None,
+        bp: None,
+        bp_cap: Duration::from_secs(10),
         route_only: false,
         cnf: String::new(),
         proof: None,
@@ -148,13 +155,22 @@ fn parse_args() -> Result<Opts, String> {
                 o.cap = Some(Duration::from_secs_f64(secs.max(0.0)));
                 i += 1;
             }
+            "--bp" => {
+                o.bp = Some(PathBuf::from(val(i)?));
+                i += 1;
+            }
+            "--bp-cap" => {
+                let secs: f64 = val(i)?.parse().map_err(|_| "bad --bp-cap")?;
+                o.bp_cap = Duration::from_secs_f64(secs.max(0.0));
+                i += 1;
+            }
             "--route-only" => o.route_only = true,
             "-h" | "--help" => {
                 return Err(
                     "usage: spinsat-hybrid [--kissat P] [--spinsat P] [--satsuma P] \
                      [--satsuma-cpu SECS] [--satsuma-mem MB] [--quantum-ms N] \
-                     [--spinsat-share F] [--spinsat-cap SECS] [--spinsat-args S] \
-                     [--kissat-args S] [-t SECS] \
+                     [--spinsat-share F] [--spinsat-cap SECS] [--bp P] [--bp-cap SECS] \
+                     [--spinsat-args S] [--kissat-args S] [-t SECS] \
                      [--route-only] <instance.cnf> [proof-file]"
                         .into(),
                 )
@@ -260,6 +276,14 @@ fn main() {
         std::process::exit(1);
     }
     let r = r.expect("routed implies parsed");
+    if let (Some(bp), 3) = (&o.bp, r.width) {
+        if let Some(m) = bp_stage(bp, &o.cnf, &r, o.bp_cap) {
+            println!("c hybrid: answer from belief propagation (model checked)");
+            println!("s SATISFIABLE");
+            print_model(&m);
+            std::process::exit(10);
+        }
+    }
     std::process::exit(portfolio(&o, &r));
 }
 
@@ -335,6 +359,65 @@ fn solve_broken(o: &Opts, b: Broken) -> Result<i32, String> {
             .map_err(|e| format!("cannot empty the proof: {e}"))?;
     }
     answer
+}
+
+/// Belief propagation with expectation-maximised clause weights, rounded and finished by
+/// WalkSAT (tools/bp/bp5.cpp, "em" mode, which reads only the formula). Runs at most `cap`;
+/// returns a model only if it satisfies every clause. Never claims UNSAT.
+fn bp_stage(bp: &PathBuf, cnf: &str, r: &Route, cap: Duration) -> Option<Vec<bool>> {
+    let dump = env::temp_dir().join(format!("spinsat-hybrid-bp-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&dump);
+    let mut child = Command::new(bp)
+        .args([&format!("file:{cnf}"), "em", "0", "0", "1"])
+        .env("DUMP", &dump)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() >= cap => {
+                let _ = child.kill();
+                let _ = child.wait();
+                println!(
+                    "c hybrid: belief propagation used its {:.1} s; moving on",
+                    cap.as_secs_f64()
+                );
+                let _ = std::fs::remove_file(&dump);
+                return None;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(_) => return None,
+        }
+    }
+    let text = std::fs::read_to_string(&dump).ok();
+    let _ = std::fs::remove_file(&dump);
+    // DUMP line: "<family> lit lit ... lit" (one literal per variable).
+    let mut model = vec![false; r.num_vars + 1];
+    let lits = text?
+        .split_whitespace()
+        .skip(1)
+        .map(str::parse::<i64>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if lits.len() != r.num_vars {
+        return None;
+    }
+    for l in lits {
+        let v = l.unsigned_abs() as usize;
+        if v == 0 || v > r.num_vars {
+            return None;
+        }
+        model[v] = l > 0;
+    }
+    if model_satisfies(&r.clauses, r.width, &model) {
+        Some(model)
+    } else {
+        println!("c hybrid: belief propagation model failed the check; ignored");
+        None
+    }
 }
 
 /// Run both solvers in turns. Returns the exit code to use.

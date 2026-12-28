@@ -36,3 +36,4 @@ bin/kissat
 bin/satsuma
 bin/spinsat
 bin/spinsat-hybrid
+bin/bp5

@@ -7,6 +7,7 @@
 #                        patched to append to the proof (scripts/kissat-append-proof.patch)
 #   bin/satsuma          Satsuma as entered in 2026 with satsuma-iter-kissat (MIT licence, linked
 #                        with Cliquer, which is GPL-2.0-or-later: a package with this file is GPL)
+#   bin/bp5              belief propagation + WalkSAT first stage (tools/bp/bp5.cpp)
 #
 # Kissat and Satsuma come from the organisers' 2026 solver archives, checked by SHA-256.
 # Set KISSAT_TARBALL and SATSUMA_TARBALL to local copies of biere.tar.xz and anders.tar.xz
@@ -43,7 +44,9 @@ mkdir -p bin
 cp "$WORK/biere/kissat/src/build/kissat" bin/kissat
 cp "$WORK/$SATSUMA_DIR/satsuma" bin/satsuma
 
+g++ -O3 -o bin/bp5 tools/bp/bp5.cpp
+
 cargo build --release
 cp target/release/spinsat bin/spinsat
 cp target/release/spinsat-hybrid bin/spinsat-hybrid
-echo "Built: bin/spinsat-hybrid, bin/spinsat, bin/kissat, bin/satsuma"
+echo "Built: bin/spinsat-hybrid, bin/spinsat, bin/kissat, bin/satsuma, bin/bp5"
