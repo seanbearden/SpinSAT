@@ -4,6 +4,18 @@
 //! Records discrete Boolean trajectory (variable flips) and optionally
 //! memory variable snapshots for investigating oscillation patterns,
 //! stagnation, and variable behavior.
+//!
+//! After the header, every record starts with one byte that says what it is:
+//!
+//! | kind | contents |
+//! |------|----------|
+//! | 0 flip | time `f64`, variable `u32`, new value `u8` |
+//! | 1 snapshot | time `f64`, one bit per variable |
+//! | 2 restart | time the attempt ended `f64`, time the next one starts `f64` |
+//! | 3 memory | time `f64`, all x_s `f64`, all x_l `f64` |
+//!
+//! Version 1 had no kind byte, so a file with memory records, or a snapshot file
+//! with a restart in it, could not be read back.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -11,11 +23,12 @@ use std::io::{self, BufWriter, Write};
 /// Magic bytes for trace file header.
 const MAGIC: &[u8; 4] = b"SPTR";
 /// File format version.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
-/// Restart sentinel: time=NaN, var=u32::MAX, val=0xFF.
-const RESTART_MARKER_VAR: u32 = u32::MAX;
-const RESTART_MARKER_VAL: u8 = 0xFF;
+const KIND_FLIP: u8 = 0;
+const KIND_SNAPSHOT: u8 = 1;
+const KIND_RESTART: u8 = 2;
+const KIND_MEMORY: u8 = 3;
 
 #[derive(Clone, Debug)]
 pub enum TraceMode {
@@ -42,6 +55,14 @@ pub struct TraceCollector {
     mode: TraceMode,
     trace_memory: bool,
     initialized: bool,
+    last_t: f64,
+    /// First write that failed; the file is incomplete from there on.
+    error: Option<io::Error>,
+}
+
+/// The value the solver reads off a voltage.
+fn sign(v: f64) -> u8 {
+    (v > 0.0) as u8
 }
 
 impl TraceCollector {
@@ -81,6 +102,8 @@ impl TraceCollector {
             mode: config.mode.clone(),
             trace_memory: config.trace_memory,
             initialized: false,
+            last_t: 0.0,
+            error: None,
         })
     }
 
@@ -88,7 +111,7 @@ impl TraceCollector {
     /// Must be called before the first integration step.
     pub fn init_signs(&mut self, v: &[f64]) {
         for (i, &vi) in v.iter().enumerate() {
-            self.prev_signs[i] = if vi >= 0.0 { 1 } else { 0 };
+            self.prev_signs[i] = sign(vi);
         }
         self.initialized = true;
     }
@@ -112,22 +135,26 @@ impl TraceCollector {
 
         // Update prev_signs
         for (i, &vi) in v.iter().enumerate() {
-            self.prev_signs[i] = if vi >= 0.0 { 1 } else { 0 };
+            self.prev_signs[i] = sign(vi);
         }
 
         self.step_count += 1;
+        self.last_t = t;
     }
 
     /// Record a restart marker so analysis can segment by restart.
     pub fn record_restart(&mut self, t: f64, v: &[f64]) {
-        // Emit sentinel record
-        let _ = self.writer.write_all(&f64::NAN.to_le_bytes());
-        let _ = self.writer.write_all(&RESTART_MARKER_VAR.to_le_bytes());
-        let _ = self.writer.write_all(&[RESTART_MARKER_VAL]);
+        // Each attempt counts its time from its own start, so say where the old one ended
+        self.put(&[KIND_RESTART]);
+        self.put(&self.last_t.to_le_bytes());
+        self.put(&t.to_le_bytes());
+        self.last_t = t;
 
         // Re-initialize signs from new state
         self.init_signs(v);
-        let _ = self.writer.flush();
+        if let Err(e) = self.writer.flush() {
+            self.error.get_or_insert(e);
+        }
     }
 
     /// Optionally record memory variable snapshots.
@@ -135,45 +162,57 @@ impl TraceCollector {
         if !self.trace_memory {
             return;
         }
-        let _ = self.writer.write_all(&t.to_le_bytes());
+        self.put(&[KIND_MEMORY]);
+        self.put(&t.to_le_bytes());
         for &xs in x_s {
-            let _ = self.writer.write_all(&xs.to_le_bytes());
+            self.put(&xs.to_le_bytes());
         }
         for &xl in x_l {
-            let _ = self.writer.write_all(&xl.to_le_bytes());
+            self.put(&xl.to_le_bytes());
         }
     }
 
-    /// Flush and finalize the trace file.
+    /// Flush and finalize the trace file. Reports the first write that failed.
     pub fn finish(mut self) -> io::Result<()> {
-        self.writer.flush()
+        match self.error.take() {
+            Some(e) => Err(e),
+            None => self.writer.flush(),
+        }
     }
 
     // --- Private methods ---
 
+    fn put(&mut self, bytes: &[u8]) {
+        if self.error.is_none() {
+            self.error = self.writer.write_all(bytes).err();
+        }
+    }
+
     fn record_flips(&mut self, t: f64, v: &[f64]) {
         for i in 0..self.num_vars {
-            let new_sign = if v[i] >= 0.0 { 1u8 } else { 0u8 };
+            let new_sign = sign(v[i]);
             if new_sign != self.prev_signs[i] {
-                // Emit flip event: f64 time + u32 var + u8 val = 13 bytes
-                let _ = self.writer.write_all(&t.to_le_bytes());
-                let _ = self.writer.write_all(&(i as u32).to_le_bytes());
-                let _ = self.writer.write_all(&[new_sign]);
+                // kind + f64 time + u32 var + u8 val = 14 bytes
+                self.put(&[KIND_FLIP]);
+                self.put(&t.to_le_bytes());
+                self.put(&(i as u32).to_le_bytes());
+                self.put(&[new_sign]);
             }
         }
     }
 
     fn record_snapshot(&mut self, t: f64, v: &[f64]) {
-        let _ = self.writer.write_all(&t.to_le_bytes());
+        self.put(&[KIND_SNAPSHOT]);
+        self.put(&t.to_le_bytes());
         // Pack booleans: ceil(num_vars / 8) bytes
         let num_bytes = (self.num_vars + 7) / 8;
         let mut packed = vec![0u8; num_bytes];
         for i in 0..self.num_vars {
-            if v[i] >= 0.0 {
+            if v[i] > 0.0 {
                 packed[i / 8] |= 1 << (i % 8);
             }
         }
-        let _ = self.writer.write_all(&packed);
+        self.put(&packed);
     }
 }
 
@@ -198,7 +237,7 @@ mod tests {
         File::open(&path).unwrap().read_to_end(&mut data).unwrap();
 
         assert_eq!(&data[0..4], b"SPTR");
-        assert_eq!(data[4], 1); // version
+        assert_eq!(data[4], 2); // version
         assert_eq!(data[5], 0); // mode = Full
         assert_eq!(u32::from_le_bytes([data[6], data[7], data[8], data[9]]), 10); // num_vars
         assert_eq!(u32::from_le_bytes([data[10], data[11], data[12], data[13]]), 20); // num_clauses
@@ -225,22 +264,24 @@ mod tests {
         let mut data = Vec::new();
         File::open(&path).unwrap().read_to_end(&mut data).unwrap();
 
-        // Header is 15 bytes, then 2 flip records of 13 bytes each
+        // Header is 15 bytes, then 2 flip records of 14 bytes each
         let body = &data[15..];
-        assert_eq!(body.len(), 26); // 2 * 13
+        assert_eq!(body.len(), 28); // 2 * 14
 
         // First flip: time=1.0, var=1, val=1
-        let t = f64::from_le_bytes(body[0..8].try_into().unwrap());
-        let var = u32::from_le_bytes(body[8..12].try_into().unwrap());
-        let val = body[12];
+        assert_eq!(body[0], KIND_FLIP);
+        let t = f64::from_le_bytes(body[1..9].try_into().unwrap());
+        let var = u32::from_le_bytes(body[9..13].try_into().unwrap());
+        let val = body[13];
         assert_eq!(t, 1.0);
         assert_eq!(var, 1);
         assert_eq!(val, 1);
 
         // Second flip: time=1.0, var=2, val=0
-        let t2 = f64::from_le_bytes(body[13..21].try_into().unwrap());
-        let var2 = u32::from_le_bytes(body[21..25].try_into().unwrap());
-        let val2 = body[25];
+        assert_eq!(body[14], KIND_FLIP);
+        let t2 = f64::from_le_bytes(body[15..23].try_into().unwrap());
+        let var2 = u32::from_le_bytes(body[23..27].try_into().unwrap());
+        let val2 = body[27];
         assert_eq!(t2, 1.0);
         assert_eq!(var2, 2);
         assert_eq!(val2, 0);
@@ -274,10 +315,10 @@ mod tests {
         File::open(&path).unwrap().read_to_end(&mut data).unwrap();
 
         // Header: 15 + 8 (interval) = 23 bytes
-        // Each snapshot: 8 (time) + ceil(10/8)=2 bytes = 10 bytes
-        // 2 snapshots = 20 bytes
+        // Each snapshot: 1 (kind) + 8 (time) + ceil(10/8)=2 bytes = 11 bytes
+        // 2 snapshots = 22 bytes
         let body = &data[23..];
-        assert_eq!(body.len(), 20);
+        assert_eq!(body.len(), 22);
     }
 
     #[test]
@@ -291,17 +332,31 @@ mod tests {
         };
         let mut tc = TraceCollector::new(&config, 3, 5).unwrap();
         tc.init_signs(&[0.5, -0.3, 0.1]);
-        tc.record_restart(10.0, &[-0.5, 0.3, -0.1]);
+        tc.record_step(7.5, &[0.5, -0.3, 0.1]);
+        tc.record_restart(0.0, &[-0.5, 0.3, -0.1]);
         tc.finish().unwrap();
 
         let mut data = Vec::new();
         File::open(&path).unwrap().read_to_end(&mut data).unwrap();
 
         let body = &data[15..];
-        assert_eq!(body.len(), 13);
-        let var = u32::from_le_bytes(body[8..12].try_into().unwrap());
-        let val = body[12];
-        assert_eq!(var, RESTART_MARKER_VAR);
-        assert_eq!(val, RESTART_MARKER_VAL);
+        assert_eq!(body.len(), 17);
+        assert_eq!(body[0], KIND_RESTART);
+        // The attempt ended at 7.5, the next one starts at 0
+        assert_eq!(f64::from_le_bytes(body[1..9].try_into().unwrap()), 7.5);
+        assert_eq!(f64::from_le_bytes(body[9..17].try_into().unwrap()), 0.0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_full_disk_is_reported() {
+        let config = TraceConfig {
+            mode: TraceMode::Full,
+            output_path: "/dev/full".to_string(),
+            trace_memory: true,
+        };
+        let mut tc = TraceCollector::new(&config, 1, 20_000).unwrap();
+        tc.record_memory_step(1.0, &[0.0; 20_000], &[1.0; 20_000]);
+        assert!(tc.finish().is_err());
     }
 }

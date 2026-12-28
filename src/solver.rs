@@ -722,8 +722,10 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
         if let Some(assignment) = attempt.solution {
             #[cfg(feature = "trace")]
             if let Some(t) = tracer.take() {
-                let _ = t.finish();
-                eprintln!("c Trace: file written");
+                match t.finish() {
+                    Ok(()) => eprintln!("c Trace: file written"),
+                    Err(e) => eprintln!("c Trace: INCOMPLETE, writing failed: {}", e),
+                }
             }
             eprintln!(
                 "c Solved after {} restarts using {:?} (elapsed: {:.1}s)",
@@ -1037,8 +1039,10 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
     // Finalize trace file
     #[cfg(feature = "trace")]
     if let Some(t) = tracer.take() {
-        let _ = t.finish();
-        eprintln!("c Trace: file written");
+        match t.finish() {
+            Ok(()) => eprintln!("c Trace: file written"),
+            Err(e) => eprintln!("c Trace: INCOMPLETE, writing failed: {}", e),
+        }
     }
 
     // Emit diagnostics before exit
