@@ -1,0 +1,453 @@
+diff --git a/src/finisher.rs b/src/finisher.rs
+index a6c7636..1bb0d59 100644
+--- a/src/finisher.rs
++++ b/src/finisher.rs
+@@ -29,6 +29,30 @@ pub struct FinisherConfig {
+     pub max_inc: u32,
+     /// PAWS: probability of a sideways (zero-score) flip when no flip improves.
+     pub flat_prob: f64,
++    /// Wait between handoffs after failed ones. None = hand off at every
++    /// near-miss the tracker reports (default).
++    pub backoff: Option<BackoffConfig>,
++}
++
++/// How long to wait, in integration steps, before the next handoff once one
++/// has failed. See `Backoff`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct BackoffConfig {
++    /// Wait after the first failed handoff in a row; it doubles with each
++    /// further failure.
++    pub base: u64,
++    /// Longest wait.
++    pub cap: u64,
++    /// This many steps without a near-miss clear the waiting.
++    pub quiet: u64,
++}
++
++impl BackoffConfig {
++    /// `base` with the usual companions: a longest wait of 64 times `base`
++    /// and 1,000 quiet steps.
++    pub fn from_base(base: u64) -> Self {
++        BackoffConfig { base, cap: base.saturating_mul(64), quiet: 1000 }
++    }
+ }
+ 
+ impl Default for FinisherConfig {
+@@ -38,6 +62,7 @@ impl Default for FinisherConfig {
+             budget_per_var: 100.0,
+             max_inc: 10,
+             flat_prob: 0.15,
++            backoff: None,
+         }
+     }
+ }
+@@ -103,6 +128,59 @@ impl NearMissTracker {
+     }
+ }
+ 
++/// Spaces out the handoffs of one trajectory once they start failing.
++///
++/// Near a solution the dynamics report a near-miss every few steps, each a
++/// few variables away from the last, and a handoff costs as much as a
++/// thousand steps or more. The first handoff after a quiet stretch is the one
++/// most likely to succeed; the hundredth in a row almost never does. So after
++/// a failed handoff the next one waits `base` steps, then twice that, and so
++/// on up to `cap`. A stretch of more than `quiet` steps with no near-miss
++/// clears the waiting. The dynamics themselves are not touched.
++#[derive(Debug, Clone)]
++pub struct Backoff {
++    cfg: BackoffConfig,
++    /// Failed handoffs in a row since the waiting was last cleared.
++    failures: u32,
++    /// First step at which a handoff may run again.
++    next_ok: u64,
++    /// Last step that was a near-miss.
++    last_near: Option<u64>,
++}
++
++impl Backoff {
++    pub fn new(cfg: BackoffConfig) -> Self {
++        Backoff { cfg, failures: 0, next_ok: 0, last_near: None }
++    }
++
++    /// Feed every step: its number and whether it is a near-miss (between 1
++    /// and the handoff limit of violated clauses).
++    pub fn observe(&mut self, step: u64, near: bool) {
++        if !near {
++            return;
++        }
++        if self.last_near.is_some_and(|last| step.saturating_sub(last) > self.cfg.quiet) {
++            self.failures = 0;
++            self.next_ok = 0;
++        }
++        self.last_near = Some(step);
++    }
++
++    /// May a handoff run at this step?
++    pub fn allows(&self, step: u64) -> bool {
++        step >= self.next_ok
++    }
++
++    /// A handoff at this step found nothing.
++    pub fn failed(&mut self, step: u64) {
++        // base * 2^failures, or the largest number once that no longer fits.
++        let fits = self.failures < u64::BITS && self.cfg.base.leading_zeros() >= self.failures;
++        let wait = if fits { self.cfg.base << self.failures } else { u64::MAX };
++        self.next_ok = step.saturating_add(wait.min(self.cfg.cap));
++        self.failures = self.failures.saturating_add(1);
++    }
++}
++
+ struct SplitMix(u64);
+ 
+ impl SplitMix {
+@@ -181,6 +259,8 @@ pub struct Finisher {
+     /// Local-search iterations over all handoffs, and the time they took.
+     pub iters: u64,
+     pub seconds: f64,
++    /// Handoffs the back-off held back.
++    pub skipped: u64,
+ }
+ 
+ const NONE: u32 = u32::MAX;
+@@ -261,14 +341,19 @@ impl Finisher {
+             solved: 0,
+             iters: 0,
+             seconds: 0.0,
++            skipped: 0,
+         }
+     }
+ 
+     /// One line of the run's diagnostics: what the handoffs cost and found.
+     pub fn report(&self) {
++        let held = match self.cfg.backoff {
++            Some(_) => format!(", {} held back", self.skipped),
++            None => String::new(),
++        };
+         eprintln!(
+-            "c finisher: {} handoffs, {} solved, {} iterations, {:.3} s",
+-            self.runs, self.solved, self.iters, self.seconds
++            "c finisher: {} handoffs, {} solved, {} iterations, {:.3} s{}",
++            self.runs, self.solved, self.iters, self.seconds, held
+         );
+     }
+ 
+@@ -633,6 +718,71 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn backoff_is_off_by_default() {
++        assert_eq!(FinisherConfig::default().backoff, None);
++        assert_eq!(BackoffConfig::from_base(32), BackoffConfig { base: 32, cap: 2048, quiet: 1000 });
++    }
++
++    #[test]
++    fn backoff_waits_double_up_to_the_cap() {
++        let mut b = Backoff::new(BackoffConfig { base: 10, cap: 35, quiet: 1000 });
++        // Nothing failed yet: every step is allowed.
++        assert!(b.allows(0) && b.allows(7));
++        b.observe(7, true);
++        b.failed(7); // wait 10
++        assert!(!b.allows(16) && b.allows(17));
++        b.observe(17, true);
++        b.failed(17); // wait 20
++        assert!(!b.allows(36) && b.allows(37));
++        b.observe(37, true);
++        b.failed(37); // wait 40, capped at 35
++        assert!(!b.allows(71) && b.allows(72));
++        b.observe(72, true);
++        b.failed(72); // still 35
++        assert!(!b.allows(106) && b.allows(107));
++    }
++
++    #[test]
++    fn a_quiet_stretch_clears_the_backoff() {
++        let cfg = BackoffConfig { base: 100, cap: 100_000, quiet: 50 };
++        let mut b = Backoff::new(cfg);
++        for step in [10, 20, 30] {
++            b.observe(step, true);
++            b.failed(step);
++        }
++        // Third failure at step 30: wait 400.
++        assert!(!b.allows(429) && b.allows(430));
++        // Steps that are not near-misses never clear it by themselves...
++        b.observe(60, false);
++        assert!(!b.allows(60));
++        // ...and a near-miss within `quiet` steps of the last one does not either.
++        b.observe(80, true);
++        assert!(!b.allows(80));
++        // More than `quiet` steps after the last near-miss, the next one starts afresh.
++        b.observe(131, true);
++        assert!(b.allows(131));
++        b.failed(131); // back to the base wait
++        assert!(!b.allows(230) && b.allows(231));
++        // Exactly `quiet` steps apart is not yet quiet.
++        b.observe(181, true);
++        assert!(!b.allows(181));
++    }
++
++    #[test]
++    fn backoff_never_overflows() {
++        let mut b = Backoff::new(BackoffConfig { base: u64::MAX / 2, cap: u64::MAX, quiet: 1 });
++        for _ in 0..200 {
++            b.failed(u64::MAX - 5);
++        }
++        assert!(!b.allows(u64::MAX - 1));
++        let mut b = Backoff::new(BackoffConfig { base: 3, cap: 1000, quiet: 1 });
++        for _ in 0..200 {
++            b.failed(5);
++        }
++        assert!(!b.allows(1004) && b.allows(1005));
++    }
++
+     #[test]
+     fn count_unsat_upto_stops_early() {
+         let c = [0.7, 0.1, 0.6, 0.9, 0.2, 0.5];
+diff --git a/src/solver.rs b/src/solver.rs
+index 27017cc..aa8cccf 100644
+--- a/src/solver.rs
++++ b/src/solver.rs
+@@ -3,7 +3,7 @@ use std::time::Instant;
+ use crate::cdcl::{CdclResult, CdclSolver};
+ use crate::dmm::{count_unsat, extract_assignment, is_solved, Derivatives, DmmState, Params};
+ use crate::fast::FastEuler;
+-use crate::finisher::{count_unsat_upto, Finisher, FinisherConfig, NearMissTracker};
++use crate::finisher::{count_unsat_upto, Backoff, Finisher, FinisherConfig, NearMissTracker};
+ use crate::formula::Formula;
+ use crate::integrator::{
+     bs3_step_with_pi, integration_step_with_engine, DerivEngine, FsalState, Method, PiController,
+@@ -274,6 +274,7 @@ fn run_attempt(
+     let attempt_start = start.elapsed().as_secs_f64();
+     // Each attempt is a new trajectory: start a fresh near-miss episode.
+     let mut near_miss = finisher.as_ref().map(|f| NearMissTracker::new(f.config().max_unsat));
++    let mut backoff = finisher.as_ref().and_then(|f| f.config().backoff).map(Backoff::new);
+     let mut step: u64 = 0;
+     let mut best_unsat = formula.num_clauses();
+     let mut best_voltages = state.v.clone();
+@@ -425,7 +426,15 @@ fn run_attempt(
+                 Some(u) => u.min(fin.config().max_unsat + 1),
+                 None => count_unsat_upto(&derivs.c_m, fin.config().max_unsat),
+             };
+-            if tracker.observe(u) {
++            if let Some(b) = backoff.as_mut() {
++                b.observe(step, u >= 1 && u <= fin.config().max_unsat);
++            }
++            let wanted = tracker.observe(u);
++            let allowed = backoff.as_ref().is_none_or(|b| b.allows(step));
++            if wanted && !allowed {
++                fin.skipped += 1;
++            }
++            if wanted && allowed {
+                 if let Some(f) = fast.as_ref() {
+                     f.store(state, derivs);
+                 }
+@@ -450,6 +459,9 @@ fn run_attempt(
+                         };
+                     }
+                 }
++                if let Some(b) = backoff.as_mut() {
++                    b.failed(step);
++                }
+             }
+         }
+ 
+@@ -722,6 +734,12 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
+             "c Finisher: PAWS from near-misses (at most {} violated clauses), {} iterations per variable",
+             c.max_unsat, c.budget_per_var
+         );
++        if let Some(b) = c.backoff {
++            eprintln!(
++                "c Finisher back-off: wait {} steps after a failed handoff, doubling up to {}; cleared by {} steps without a near-miss",
++                b.base, b.cap, b.quiet
++            );
++        }
+     }
+ 
+     // Initialize trace collector if configured
+diff --git a/src/main.rs b/src/main.rs
+index 335e531..ddba03c 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -354,6 +354,23 @@ fn main() {
+                 });
+                 finisher.get_or_insert_with(Default::default).budget_per_var = b;
+             }
++            "--finisher-backoff" => {
++                // <base> or <base>,<cap>,<quiet>, all in integration steps.
++                i += 1;
++                let parts: Option<Vec<u64>> =
++                    args.get(i).map(|s| s.split(',').map(|p| p.parse::<u64>().ok()).collect()).unwrap_or(None);
++                let b = match parts.as_deref() {
++                    Some(&[base]) if base >= 1 => spinsat::finisher::BackoffConfig::from_base(base),
++                    Some(&[base, cap, quiet]) if base >= 1 && cap >= base && quiet >= 1 => {
++                        spinsat::finisher::BackoffConfig { base, cap, quiet }
++                    }
++                    _ => {
++                        eprintln!("--finisher-backoff needs <base> or <base>,<cap>,<quiet>: whole numbers of steps, base at least 1, cap at least base, quiet at least 1");
++                        process::exit(1);
++                    }
++                };
++                finisher.get_or_insert_with(Default::default).backoff = Some(b);
++            }
+             "--sparse-engine" => {
+                 use_sparse_engine = true;
+             }
+@@ -421,6 +438,7 @@ fn main() {
+                 eprintln!("      --finisher         Hand near-solutions (at most 3 violated clauses) to a short PAWS local search");
+                 eprintln!("      --finisher-k <n>   Violated-clause limit for a handoff (default: 3; implies --finisher)");
+                 eprintln!("      --finisher-budget <v> Local-search iterations per variable per handoff (default: 100; implies --finisher)");
++                eprintln!("      --finisher-backoff <b[,cap,quiet]> After a failed handoff wait b steps before the next, doubling up to cap (default 64 b); quiet steps (default 1000) without a near-miss clear the wait. Off by default; implies --finisher");
+                 eprintln!("      --sparse-engine    Use sparse matrix derivative engine (challenger)");
+                 eprintln!("      --maxsat           MaxSAT mode: run to the time limit and report the assignment with the lowest cost (reads cnf and wcnf; see docs/maxsat.md)");
+                 eprintln!("      --maxsat-cap <v>   MaxSAT mode: upper bound on soft clauses' long-term memory (default: none)");
+diff --git atests/finisher_backoff.rs b/tests/finisher_backoff.rs
+new file mode 100644
+index 0000000..dbc1d85
+--- /dev/null
++++ b/tests/finisher_backoff.rs
+@@ -0,0 +1,144 @@
++//! `--finisher-backoff`: fewer handoffs to the local search, the same dynamics.
++//!
++//! The back-off only decides which near-misses are handed over. With a local
++//! search too short to solve anything (one iteration per handoff), a run with
++//! the back-off must take the same steps as a run without it, and every
++//! handoff of the plain run must be either made or held back.
++//! Whether the back-off solves more in the same time is a measurement
++//! (docs/finisher.md), not a test.
++
++use std::io::Write;
++use std::process::{Command, Output};
++
++use tempfile::NamedTempFile;
++
++struct Rng(u64);
++
++impl Rng {
++    fn next(&mut self) -> u64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        self.0
++    }
++    fn below(&mut self, n: usize) -> usize {
++        (self.next() % n as u64) as usize
++    }
++}
++
++/// Uniform random 3-SAT well above the threshold: no run solves it, and at
++/// this size the dynamics pass under 30 violated clauses again and again.
++fn hard_formula() -> NamedTempFile {
++    let (n, m) = (60, 300);
++    let mut rng = Rng(0x5eed_1234_abcd_ef01);
++    let mut text = format!("p cnf {n} {m}\n");
++    let mut clauses = 0;
++    while clauses < m {
++        let (a, b, c) = (rng.below(n), rng.below(n), rng.below(n));
++        if a == b || a == c || b == c {
++            continue;
++        }
++        for v in [a, b, c] {
++            let lit = v as i64 + 1;
++            text.push_str(&format!("{} ", if rng.below(2) == 1 { lit } else { -lit }));
++        }
++        text.push_str("0\n");
++        clauses += 1;
++    }
++    let mut file = NamedTempFile::new().unwrap();
++    file.write_all(text.as_bytes()).unwrap();
++    file
++}
++
++fn run(file: &NamedTempFile, args: &[&str]) -> Output {
++    Command::new(env!("CARGO_BIN_EXE_spinsat"))
++        .arg(file.path())
++        .args(["--no-preprocess", "--no-restart", "-s", "1", "-t", "600", "--max-steps", "4000"])
++        .args(["--finisher-k", "30", "--finisher-budget", "0.001"])
++        .args(args)
++        .output()
++        .unwrap()
++}
++
++fn stderr(o: &Output) -> String {
++    String::from_utf8_lossy(&o.stderr).into_owned()
++}
++
++/// The numbers of `c finisher: A handoffs, B solved, C iterations, D s[, E held back]`.
++fn report(err: &str) -> (u64, u64, Option<u64>) {
++    let line = err.lines().find(|l| l.starts_with("c finisher:")).unwrap_or_else(|| panic!("no report in:\n{err}"));
++    let nums: Vec<u64> = line
++        .split(|c: char| !c.is_ascii_digit())
++        .filter(|s| !s.is_empty())
++        .map(|s| s.parse().unwrap())
++        .collect();
++    let held = line.contains("held back").then(|| *nums.last().unwrap());
++    (nums[0], nums[1], held)
++}
++
++fn steps(err: &str) -> u64 {
++    let line = err.lines().find(|l| l.starts_with("c steps:")).unwrap_or_else(|| panic!("no steps in:\n{err}"));
++    line["c steps:".len()..].trim().parse().unwrap()
++}
++
++#[test]
++fn the_backoff_holds_handoffs_back_and_leaves_the_dynamics_alone() {
++    let file = hard_formula();
++    let plain = stderr(&run(&file, &[]));
++    let slow = stderr(&run(&file, &["--finisher-backoff", "50,400,100000"]));
++
++    assert!(!plain.contains("Finisher back-off"), "{plain}");
++    assert!(slow.contains("c Finisher back-off: wait 50 steps after a failed handoff, doubling up to 400"), "{slow}");
++
++    let (plain_runs, plain_solved, plain_held) = report(&plain);
++    let (slow_runs, slow_solved, slow_held) = report(&slow);
++    assert_eq!((plain_solved, slow_solved), (0, 0));
++    assert_eq!(plain_held, None, "no back-off, nothing to report as held back");
++    let slow_held = slow_held.expect("the report names the handoffs held back");
++
++    // The formula must make this test bite: many handoffs without the back-off.
++    assert!(plain_runs >= 50, "only {plain_runs} handoffs: {plain}");
++    // Same trajectory, step for step...
++    assert_eq!((steps(&plain), steps(&slow)), (4000, 4000));
++    // ...so the same near-misses asked for a handoff, and each was made or held back.
++    assert_eq!(slow_runs + slow_held, plain_runs);
++    // Waits of 50 to 400 steps that are never cleared: at most 1 + 4000 / 50 handoffs.
++    assert!(slow_runs <= 81 && slow_runs < plain_runs, "{slow_runs} of {plain_runs}");
++    assert!(slow_runs >= 4000 / 400 / 2, "the back-off must still hand off: {slow_runs}");
++}
++
++#[test]
++fn one_number_sets_the_usual_cap_and_quiet_stretch() {
++    let file = hard_formula();
++    let err = stderr(&run(&file, &["--finisher-backoff", "32"]));
++    assert!(
++        err.contains("wait 32 steps after a failed handoff, doubling up to 2048; cleared by 1000 steps without a near-miss"),
++        "{err}"
++    );
++}
++
++#[test]
++fn bad_backoff_settings_are_errors() {
++    let file = hard_formula();
++    for bad in ["0", "abc", "32,16,1000", "32,64", "32,64,0", "1,2,3,4", ""] {
++        let o = run(&file, &["--finisher-backoff", bad]);
++        assert!(!o.status.success(), "accepted {bad:?}");
++        assert!(stderr(&o).contains("--finisher-backoff needs"), "{bad:?}: {}", stderr(&o));
++    }
++}
++
++#[test]
++fn the_planted_preset_keeps_a_backoff_given_before_or_after_it() {
++    let file = hard_formula();
++    for args in [["--finisher-backoff", "32", "--preset", "planted"], ["--preset", "planted", "--finisher-backoff", "32"]] {
++        let o = Command::new(env!("CARGO_BIN_EXE_spinsat"))
++            .arg(file.path())
++            .args(["-t", "600", "--max-steps", "200"])
++            .args(args)
++            .output()
++            .unwrap();
++        let err = stderr(&o);
++        assert!(err.contains("Finisher back-off: wait 32 steps"), "{err}");
++        assert!(err.contains("(at most 3 violated clauses), 100 iterations per variable"), "{err}");
++    }
++}

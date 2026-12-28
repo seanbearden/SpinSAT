@@ -857,7 +857,7 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
             eprintln!("c steps: {}", global_steps);
             eprintln!("c integration_time: {:.6e}", global_integration_time);
             if let Some(ref f) = finisher {
-                eprintln!("c finisher: {} handoffs, {} solved", f.runs, f.solved);
+                f.report();
             }
             return SolveResult::Sat(assignment);
         }
@@ -1173,6 +1173,9 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
     eprintln!("c final_dt: {:.6e}", global_final_dt);
     eprintln!("c steps: {}", global_steps);
     eprintln!("c integration_time: {:.6e}", global_integration_time);
+    if let Some(ref f) = finisher {
+        f.report();
+    }
 
     // DMM exhausted its budget without finding SAT
     if config.cdcl_fallback {

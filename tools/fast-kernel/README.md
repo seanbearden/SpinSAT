@@ -12,6 +12,7 @@ The record behind "Do solve rates hold?" in `docs/kernels.md`.
 | `explore.py` | One extra summary that is not part of any verdict. |
 | `caps.json` | The step caps the pilot set. |
 | `speed.py`, `speed.jsonl` | The timing method and rows behind "Measured speed" of the fast kernel. |
+| `speed_avx2.py`, `speed_avx2_summary.py`, `speed_avx2_run1.jsonl`, `speed_avx2_run2.jsonl` | The same method with the AVX2 versions of both kernels (`SPINSAT_KERNEL=avx2`), measured twice: the rows behind "With AVX2 only". |
 
 Arms: `A500`, `A1000` (default settings), `B1000` (`--preset planted`), `Y500`, `Y1000` (default kernel with seeds
 11 to 13, the yardsticks), `AR1000` (the repeat at 1,000 variables). `f` is the formula's number within its arm,
