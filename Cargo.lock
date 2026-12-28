@@ -402,6 +402,7 @@ version = "0.5.15"
 dependencies = [
  "cadical-sys",
  "cxx",
+ "libc",
  "tempfile",
 ]
 
