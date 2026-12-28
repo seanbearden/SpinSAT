@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.20](https://github.com/seanbearden/SpinSAT/compare/v0.5.19...v0.5.20) - 2026-12-28
+
+### Added
+
+- add --fast-kernel (32-bit, 16 clauses at once, off by default) and --max-steps
+- add --preset wide for formulas with long clauses
+
 ## [0.5.19](https://github.com/seanbearden/SpinSAT/compare/v0.5.18...v0.5.19) - 2026-12-28
 
 ### Added
