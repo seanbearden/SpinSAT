@@ -180,6 +180,14 @@ impl TraceCollector {
         }
     }
 
+    /// Finalize the trace file and say, as a solver comment line, how it went.
+    pub fn finish_message(self) -> String {
+        match self.finish() {
+            Ok(()) => "c Trace: file written".to_string(),
+            Err(e) => format!("c Trace: INCOMPLETE, writing failed: {}", e),
+        }
+    }
+
     // --- Private methods ---
 
     fn put(&mut self, bytes: &[u8]) {
@@ -357,6 +365,6 @@ mod tests {
         };
         let mut tc = TraceCollector::new(&config, 1, 20_000).unwrap();
         tc.record_memory_step(1.0, &[0.0; 20_000], &[1.0; 20_000]);
-        assert!(tc.finish().is_err());
+        assert!(tc.finish_message().contains("INCOMPLETE"));
     }
 }
