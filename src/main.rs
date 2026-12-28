@@ -117,6 +117,7 @@ fn main() {
     let mut xl_decay: f64 = 0.5;
     let mut use_sparse_engine = false;
     let mut enable_ser = false;
+    let mut finisher: Option<spinsat::finisher::FinisherConfig> = None;
     let mut cli_beta: Option<f64> = None;
     let mut cli_dt_min: Option<f64> = None;
     let mut cli_gamma: Option<f64> = None;
@@ -268,6 +269,25 @@ fn main() {
             "--ser" => {
                 enable_ser = true;
             }
+            "--finisher" => {
+                finisher.get_or_insert_with(Default::default);
+            }
+            "--finisher-k" => {
+                i += 1;
+                let k = args.get(i).and_then(|s| s.parse::<usize>().ok()).filter(|&k| k >= 1).unwrap_or_else(|| {
+                    eprintln!("--finisher-k needs a whole number of at least 1");
+                    process::exit(1);
+                });
+                finisher.get_or_insert_with(Default::default).max_unsat = k;
+            }
+            "--finisher-budget" => {
+                i += 1;
+                let b = args.get(i).and_then(|s| s.parse::<f64>().ok()).filter(|&b| b > 0.0).unwrap_or_else(|| {
+                    eprintln!("--finisher-budget needs a positive number (iterations per variable)");
+                    process::exit(1);
+                });
+                finisher.get_or_insert_with(Default::default).budget_per_var = b;
+            }
             "--sparse-engine" => {
                 use_sparse_engine = true;
             }
@@ -328,6 +348,9 @@ fn main() {
                 eprintln!("      --alpha-interval <v> Time between alpha adjustments (default: 1e4)");
                 eprintln!("      --activity-threshold <v> Skip voltage derivs for satisfied clauses (0=off, try 0.01)");
                 eprintln!("      --ser              Enable SER convergence acceleration (grows dt near solution)");
+                eprintln!("      --finisher         Hand near-solutions (at most 3 violated clauses) to a short PAWS local search");
+                eprintln!("      --finisher-k <n>   Violated-clause limit for a handoff (default: 3; implies --finisher)");
+                eprintln!("      --finisher-budget <v> Local-search iterations per variable per handoff (default: 100; implies --finisher)");
                 eprintln!("      --sparse-engine    Use sparse matrix derivative engine (challenger)");
                 eprintln!("  -V, --version          Print version");
                 eprintln!("  -h, --help             Show this help");
@@ -527,6 +550,7 @@ fn main() {
     config.use_sparse_engine = use_sparse_engine;
     config.time_already_used_secs = run_start.elapsed().as_secs_f64();
     config.enable_ser = enable_ser;
+    config.finisher = finisher;
 
     config.stagnation_patience = match cli_stagnation_patience {
         Some(p) => p.max(1),
