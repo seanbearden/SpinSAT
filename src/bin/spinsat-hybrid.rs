@@ -3,8 +3,11 @@
 //! Usage: `spinsat-hybrid [options] <instance.cnf> [proof-file]`
 //!
 //! The router (`spinsat::route`) reads the formula once. A formula that is not
-//! random-like is handed to Kissat by `exec`, so Kissat runs exactly as it would
-//! alone (same process, same arguments, same proof). A random-like formula gets
+//! random-like goes to Satsuma first, which looks for symmetry
+//! (`spinsat::symmetry`). If it finds some, Kissat solves Satsuma's formula and
+//! appends to its proof. If it finds none, or fails, the original formula is
+//! handed to Kissat by `exec`, so Kissat runs exactly as it would alone (same
+//! process, same arguments, same proof). A random-like formula gets
 //! both solvers as two child processes that never run at the same time: one
 //! runs for a quantum while the other is stopped with SIGSTOP, then they swap.
 //! On one core that is a 50/50 split of CPU time.
@@ -15,10 +18,16 @@
 //! - UNSAT only ever comes from Kissat, with Kissat's own proof file. SpinSAT's
 //!   dynamics cannot show that a formula has no solution, and the lane never
 //!   says so: if SpinSAT stops without a model, Kissat gets the whole core.
+//! - After symmetry breaking, SAT is printed only after the model is checked
+//!   against the original formula, and UNSAT only if the proof still starts
+//!   with Satsuma's steps. Otherwise Kissat starts again on the original.
 //!
 //! Options:
 //!   --kissat <path>       Kissat binary (default: `kissat` next to this program)
 //!   --spinsat <path>      SpinSAT binary (default: `spinsat` next to this program)
+//!   --satsuma <path>      Satsuma binary (default: `satsuma` next to this program)
+//!   --satsuma-cpu <s>     CPU time limit for Satsuma in seconds (default 300, 0 = skip it)
+//!   --satsuma-mem <mb>    Memory limit for Satsuma (default 3/4 of the machine, at most 24576)
 //!   --quantum-ms <n>      Time slice per turn (default 1000)
 //!   --spinsat-share <f>   Fraction of each round given to SpinSAT (default 0.5)
 //!   --spinsat-args <s>    Extra arguments for SpinSAT, space separated
@@ -33,16 +42,19 @@ use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use spinsat::route::{model_satisfies, parse_model, route, Route};
+use spinsat::symmetry::{self, break_symmetry, checked_model, Broken, Limits, Outcome};
 
 struct Opts {
     kissat: PathBuf,
     spinsat: PathBuf,
+    satsuma: PathBuf,
+    satsuma_limits: Limits,
     quantum: Duration,
     share: f64,
     spinsat_args: Vec<String>,
@@ -65,6 +77,8 @@ fn parse_args() -> Result<Opts, String> {
     let mut o = Opts {
         kissat: sibling("kissat"),
         spinsat: sibling("spinsat"),
+        satsuma: sibling("satsuma"),
+        satsuma_limits: Limits::default(),
         quantum: Duration::from_millis(1000),
         share: 0.5,
         spinsat_args: Vec::new(),
@@ -91,6 +105,18 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--spinsat" => {
                 o.spinsat = PathBuf::from(val(i)?);
+                i += 1;
+            }
+            "--satsuma" => {
+                o.satsuma = PathBuf::from(val(i)?);
+                i += 1;
+            }
+            "--satsuma-cpu" => {
+                o.satsuma_limits.cpu_s = val(i)?.parse().map_err(|_| "bad --satsuma-cpu")?;
+                i += 1;
+            }
+            "--satsuma-mem" => {
+                o.satsuma_limits.mem_mb = val(i)?.parse().map_err(|_| "bad --satsuma-mem")?;
                 i += 1;
             }
             "--quantum-ms" => {
@@ -125,8 +151,10 @@ fn parse_args() -> Result<Opts, String> {
             "--route-only" => o.route_only = true,
             "-h" | "--help" => {
                 return Err(
-                    "usage: spinsat-hybrid [--kissat P] [--spinsat P] [--quantum-ms N] \
-                     [--spinsat-share F] [--spinsat-cap SECS] [--spinsat-args S] [--kissat-args S] [-t SECS] \
+                    "usage: spinsat-hybrid [--kissat P] [--spinsat P] [--satsuma P] \
+                     [--satsuma-cpu SECS] [--satsuma-mem MB] [--quantum-ms N] \
+                     [--spinsat-share F] [--spinsat-cap SECS] [--spinsat-args S] \
+                     [--kissat-args S] [-t SECS] \
                      [--route-only] <instance.cnf> [proof-file]"
                         .into(),
                 )
@@ -141,8 +169,12 @@ fn parse_args() -> Result<Opts, String> {
 }
 
 fn kissat_command(o: &Opts) -> Command {
+    kissat_on(o, Path::new(&o.cnf))
+}
+
+fn kissat_on(o: &Opts, cnf: &Path) -> Command {
     let mut c = Command::new(&o.kissat);
-    c.args(&o.kissat_args).arg(&o.cnf);
+    c.args(&o.kissat_args).arg(cnf);
     if let Some(p) = &o.proof {
         c.arg(p);
     }
@@ -212,13 +244,97 @@ fn main() {
     if o.route_only {
         return;
     }
+    // The bundled Kissat appends to the proof, so an old file must not be left in place.
+    if let Err(e) = symmetry::empty_proof(o.proof.as_deref()) {
+        eprintln!("c hybrid: cannot create the proof file: {e}");
+        std::process::exit(1);
+    }
     if !routed {
+        if o.satsuma_limits.cpu_s > 0 && r.is_some() {
+            if let Some(code) = with_symmetry(&o) {
+                std::process::exit(code);
+            }
+        }
         let err = kissat_command(&o).exec();
         eprintln!("c hybrid: cannot exec kissat {}: {err}", o.kissat.display());
         std::process::exit(1);
     }
     let r = r.expect("routed implies parsed");
     std::process::exit(portfolio(&o, &r));
+}
+
+/// Satsuma, then Kissat on Satsuma's formula. Returns the exit code, or None when Kissat
+/// should solve the original formula (the proof file is then empty).
+fn with_symmetry(o: &Opts) -> Option<i32> {
+    let start = Instant::now();
+    let outcome = break_symmetry(&o.satsuma, &o.cnf, o.proof.as_deref(), o.satsuma_limits);
+    let secs = start.elapsed().as_secs_f64();
+    let result = match outcome {
+        Outcome::Original(why) => Err(why),
+        Outcome::Broken(b) => {
+            println!(
+                "c hybrid: satsuma added {} symmetry clauses in {secs:.3} s -> kissat on its formula",
+                b.added
+            );
+            let _ = std::io::stdout().flush();
+            solve_broken(o, b)
+        }
+    };
+    match result {
+        Ok(code) => Some(code),
+        Err(why) => {
+            println!("c hybrid: {why} ({secs:.3} s of symmetry search) -> kissat");
+            let _ = std::io::stdout().flush();
+            None
+        }
+    }
+}
+
+/// Kissat on Satsuma's formula. The answer is printed only after it is checked; an `Err`
+/// says why it was not, with the proof emptied again.
+fn solve_broken(o: &Opts, b: Broken) -> Result<i32, String> {
+    let mut cmd = kissat_on(o, b.formula.path());
+    cmd.stderr(Stdio::inherit());
+    symmetry::die_with_parent(&mut cmd);
+    let answer = cmd
+        .output()
+        .map_err(|e| format!("cannot start kissat: {e}"))
+        .and_then(|run| {
+            let out = String::from_utf8_lossy(&run.stdout).into_owned();
+            match run.status.code() {
+                Some(10) => {
+                    let model = File::open(&o.cnf)
+                        .and_then(|f| checked_model(&out, BufReader::with_capacity(1 << 20, f)))
+                        .map_err(|e| format!("cannot check the model: {e}"))?
+                        .ok_or("model does not satisfy the original formula; ignored")?;
+                    println!("c hybrid: answer from satsuma+kissat (model checked)");
+                    println!("s SATISFIABLE");
+                    print_model(&model);
+                    Ok(10)
+                }
+                Some(20) => {
+                    let kept = match (&b.proof, &o.proof) {
+                        (Some(prefix), Some(path)) => prefix.still_in(Path::new(path)),
+                        _ => true,
+                    };
+                    if !kept {
+                        return Err("kissat overwrote satsuma's part of the proof; ignored".into());
+                    }
+                    print!("c hybrid: answer from satsuma+kissat\n{out}");
+                    let _ = std::io::stdout().flush();
+                    Ok(20)
+                }
+                _ => Err(format!(
+                    "kissat stopped on satsuma's formula ({})",
+                    run.status
+                )),
+            }
+        });
+    if answer.is_err() {
+        symmetry::empty_proof(o.proof.as_deref())
+            .map_err(|e| format!("cannot empty the proof: {e}"))?;
+    }
+    answer
 }
 
 /// Run both solvers in turns. Returns the exit code to use.
