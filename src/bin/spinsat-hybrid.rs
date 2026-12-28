@@ -30,6 +30,7 @@
 //!   --satsuma-mem <mb>    Memory limit for Satsuma (default 3/4 of the machine, at most 24576)
 //!   --quantum-ms <n>      Time slice per turn (default 1000)
 //!   --spinsat-share <f>   Fraction of each round given to SpinSAT (default 0.5)
+//!   --spinsat-delay <s>   Kissat runs alone for its first s seconds (default 0)
 //!   --spinsat-args <s>    Extra arguments for SpinSAT, space separated
 //!   --kissat-args <s>     Extra arguments for Kissat, space separated
 //!   -t <secs>             SpinSAT's own time limit (default 5000)
@@ -60,6 +61,7 @@ struct Opts {
     satsuma_limits: Limits,
     quantum: Duration,
     share: f64,
+    delay: Duration,
     spinsat_args: Vec<String>,
     kissat_args: Vec<String>,
     timeout: u64,
@@ -86,6 +88,7 @@ fn parse_args() -> Result<Opts, String> {
         satsuma_limits: Limits::default(),
         quantum: Duration::from_millis(1000),
         share: 0.5,
+        delay: Duration::ZERO,
         spinsat_args: Vec::new(),
         kissat_args: Vec::new(),
         timeout: 5000,
@@ -131,6 +134,11 @@ fn parse_args() -> Result<Opts, String> {
                 o.quantum = Duration::from_millis(ms.max(10));
                 i += 1;
             }
+            "--spinsat-delay" => {
+                let secs: f64 = val(i)?.parse().map_err(|_| "bad --spinsat-delay")?;
+                o.delay = Duration::from_secs_f64(secs.max(0.0));
+                i += 1;
+            }
             "--spinsat-share" => {
                 o.share = val(i)?.parse().map_err(|_| "bad --spinsat-share")?;
                 if !(0.0..1.0).contains(&o.share) {
@@ -169,7 +177,7 @@ fn parse_args() -> Result<Opts, String> {
                 return Err(
                     "usage: spinsat-hybrid [--kissat P] [--spinsat P] [--satsuma P] \
                      [--satsuma-cpu SECS] [--satsuma-mem MB] [--quantum-ms N] \
-                     [--spinsat-share F] [--spinsat-cap SECS] [--bp P] [--bp-cap SECS] \
+                     [--spinsat-share F] [--spinsat-delay SECS] [--spinsat-cap SECS] [--bp P] [--bp-cap SECS] \
                      [--spinsat-args S] [--kissat-args S] [-t SECS] \
                      [--route-only] <instance.cnf> [proof-file]"
                         .into(),
@@ -442,6 +450,9 @@ fn portfolio(o: &Opts, r: &Route) -> i32 {
     let (mut spin, s_out) = match spinsat {
         Ok(mut c) => {
             let h = drain(&mut c);
+            if !o.delay.is_zero() {
+                signal(&c, libc::SIGSTOP);
+            }
             (Some(c), Some(h))
         }
         Err(e) => {
@@ -451,7 +462,10 @@ fn portfolio(o: &Opts, r: &Route) -> i32 {
     };
     let spin_q = o.quantum.mul_f64(o.share * 2.0);
     let kiss_q = o.quantum.mul_f64((1.0 - o.share) * 2.0);
-    let mut spinsat_turn = spin.is_some();
+    // With a delay, Kissat's first turn lasts the whole delay, so formulas it solves
+    // quickly (most unsatisfiable ones) never pay for the SpinSAT lane.
+    let mut spinsat_turn = spin.is_some() && o.delay.is_zero();
+    let mut first_kissat_turn = !o.delay.is_zero();
     let mut s_out = s_out;
     let poll = Duration::from_millis(5);
     let mut spin_used = Duration::ZERO;
@@ -463,7 +477,13 @@ fn portfolio(o: &Opts, r: &Route) -> i32 {
             (spin_q, true)
         } else {
             signal(&kissat, libc::SIGCONT);
-            (kiss_q, false)
+            let len = if first_kissat_turn {
+                o.delay.max(kiss_q)
+            } else {
+                kiss_q
+            };
+            first_kissat_turn = false;
+            (len, false)
         };
         let turn_start = Instant::now();
         while spin.is_none() || turn_start.elapsed() < turn_len {

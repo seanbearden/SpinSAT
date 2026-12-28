@@ -55,6 +55,69 @@ fn run(args: &[&str]) -> (String, i32) {
     )
 }
 
+/// `random_cnf` with every all-negative clause given one positive literal, so all-true
+/// satisfies it and the degrees stay random-like. Returns the path and an all-true model line.
+fn easy_cnf(dir: &Path) -> (PathBuf, String) {
+    let text = fs::read_to_string(random_cnf(dir)).unwrap();
+    let mut cnf = String::new();
+    for line in text.lines() {
+        if line.starts_with('p') {
+            cnf.push_str(line);
+            cnf.push('\n');
+            continue;
+        }
+        let mut lits: Vec<i64> = line
+            .split_whitespace()
+            .map(|t| t.parse().unwrap())
+            .collect();
+        if lits[..3].iter().all(|&l| l < 0) {
+            lits[0] = -lits[0];
+        }
+        cnf.push_str(&format!("{} {} {} 0\n", lits[0], lits[1], lits[2]));
+    }
+    let path = dir.join("easy.cnf");
+    fs::write(&path, cnf).unwrap();
+    let all_true: String = (1..=60).map(|v| format!(" {v}")).collect();
+    (path, all_true)
+}
+
+#[test]
+fn spinsat_delay_lets_a_fast_kissat_answer_alone() {
+    let d = tempfile::tempdir().unwrap();
+    let (path, all_true) = easy_cnf(d.path());
+    // SpinSAT would answer (correctly) after 0.3 s of its own running time;
+    // Kissat answers after 1 s.
+    let spinsat = script(
+        d.path(),
+        "spinsat",
+        &format!("sleep 0.3; echo 's SATISFIABLE'; echo 'v{all_true} 0'"),
+    );
+    let kissat = script(
+        d.path(),
+        "kissat",
+        "sleep 1; echo 's UNSATISFIABLE'; exit 20",
+    );
+    let base = [
+        "--kissat",
+        kissat.to_str().unwrap(),
+        "--spinsat",
+        spinsat.to_str().unwrap(),
+    ];
+    // No delay: SpinSAT's first turn comes first and its checked model wins.
+    let mut args = base.to_vec();
+    args.push(path.to_str().unwrap());
+    let (out, code) = run(&args);
+    assert!(out.contains("answer from spinsat"), "{out}");
+    assert_eq!(code, 10, "{out}");
+    // A 3 s delay: Kissat runs alone and answers before SpinSAT ever runs.
+    let mut args = vec!["--spinsat-delay", "3"];
+    args.extend(base);
+    args.push(path.to_str().unwrap());
+    let (out, code) = run(&args);
+    assert!(out.contains("answer from kissat"), "{out}");
+    assert_eq!(code, 20, "{out}");
+}
+
 #[test]
 fn structured_formula_goes_to_kissat_with_its_proof_path() {
     let d = tempfile::tempdir().unwrap();
