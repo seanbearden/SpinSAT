@@ -10,6 +10,7 @@ Used by benchmark_suite.py --cloud. Not intended to be run standalone.
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -73,6 +74,12 @@ class CloudBenchmark:
             "crew-member": (actor or "unknown").replace("/", "-"),
             "run-id": ts,
         }
+
+    def attach(self, instance_name):
+        """Point at an existing benchmark VM, and at the results it uploaded."""
+        self.instance_name = instance_name
+        self._instance_created = True
+        self._run_id = instance_name.removeprefix("spinsat-bench-")
 
     # ------------------------------------------------------------------
     # GCP helpers
@@ -423,8 +430,11 @@ fi
 
         # Pull from GCS on the VM
         print("  Pulling instances from GCS on VM...")
+        # Only this run's files: the bucket also holds those of earlier runs
+        wanted = " ".join(shlex.quote(f"{bucket_uri}/{os.path.basename(p)}") for p in instance_paths)
         self._ssh(
-            f"mkdir -p /tmp/instances && gsutil -m cp '{bucket_uri}/*.cnf' /tmp/instances/",
+            f"mkdir -p /tmp/instances && printf '%s\\n' {wanted}"
+            " | gsutil -m cp -I /tmp/instances/",
             timeout=300,
         )
         print(f"  {len(instance_paths)} instances ready on VM.")
@@ -517,7 +527,7 @@ fi
                     if consecutive_failures >= max_consecutive_failures:
                         print(f"\n  SSH failed {max_consecutive_failures}x consecutively. Giving up on polling.")
                         print(f"  Worker continues on VM: {self.instance_name}")
-                        print(f"  Recover: --cloud-recover {self.instance_name} --cloud-zone {self.zone}")
+                        print(f"  Recover: --cloud-recover {self.instance_name} --cloud-zone {self.zone} --timeout {timeout}")
                         break
                     print(f"  SSH poll returned non-zero (attempt {consecutive_failures}/{max_consecutive_failures})")
                     continue
@@ -553,6 +563,10 @@ fi
                     print(line)
                 last_line_count += len(log_lines)
 
+                if status == "incomplete":
+                    print(f"  WARNING: a worker died, only {results_count} results")
+                    break
+
                 if status == "completed":
                     print(f"  Worker completed. ({results_count} results)")
                     if self._metrics:
@@ -569,7 +583,7 @@ fi
                 if consecutive_failures >= max_consecutive_failures:
                     print(f"\n  SSH timed out {max_consecutive_failures}x consecutively. Giving up on polling.")
                     print(f"  Worker continues on VM: {self.instance_name}")
-                    print(f"  Recover: --cloud-recover {self.instance_name} --cloud-zone {self.zone}")
+                    print(f"  Recover: --cloud-recover {self.instance_name} --cloud-zone {self.zone} --timeout {timeout}")
                     break
                 print(f"  SSH timeout (attempt {consecutive_failures}/{max_consecutive_failures}), retrying in {poll_interval}s...")
 
@@ -581,7 +595,7 @@ fi
                 if consecutive_failures >= max_consecutive_failures:
                     print(f"\n  Polling failed {max_consecutive_failures}x. Giving up.")
                     print(f"  Worker continues on VM: {self.instance_name}")
-                    print(f"  Recover: --cloud-recover {self.instance_name} --cloud-zone {self.zone}")
+                    print(f"  Recover: --cloud-recover {self.instance_name} --cloud-zone {self.zone} --timeout {timeout}")
                     break
                 print(f"  Poll error ({e}), retrying...")
 
@@ -649,6 +663,15 @@ fi
         except Exception:
             pass
 
+        solver_version = None
+        try:
+            result = self._ssh("/tmp/spinsat --version", timeout=10)
+            words = (getattr(result, "stdout", "") or "").split()
+            if len(words) == 2 and words[0] == "spinsat":
+                solver_version = words[1]
+        except Exception:
+            pass
+
         # The worker logs whether it could turn turbo off (often not, on a VM)
         turbo_disabled = None
         try:
@@ -675,6 +698,7 @@ fi
                 "turbo_disabled": turbo_disabled,
                 "parallelism": self.parallelism,
                 "instance_name": self.instance_name,
+                "solver_version": solver_version,
             },
             "instances": raw_instances,
         }

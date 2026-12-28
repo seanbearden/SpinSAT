@@ -176,25 +176,28 @@ def _record_trial_results(study_name, trial_number, params, instance_results, co
 
     try:
         cur = conn.cursor()
-        run_id = f"optuna_{study_name}_trial{trial_number}"
         solver_version = detect_solver_version(SOLVER_CMD)
         git_commit, git_dirty = detect_git_info()
         timestamp = time.strftime("%Y-%m-%dT%H:%M:%S")
 
-        # Build solver_args string from params
-        cmd_parts = build_solver_cmd(params, config.timeout_s, seed=0)
-        solver_args = " ".join(cmd_parts[1:])  # skip solver binary path
-
-        cur.execute("""
-            INSERT INTO runs (run_id, solver_version, git_commit, git_dirty,
-                timestamp, timeout_s, tag, notes, cli_command)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (run_id) DO NOTHING
-        """, (run_id, solver_version, git_commit, git_dirty,
-              timestamp, config.timeout_s,
-              f"optuna-{study_name}-t{trial_number}",
-              f"Optuna study={study_name} trial={trial_number}",
-              solver_args))
+        # One run per seed: results are keyed by run and puzzle, so in a single run
+        # every seed after the first would be dropped.
+        run_ids = {
+            seed: f"optuna_{study_name}_trial{trial_number}_seed{seed}"
+            for seed in dict.fromkeys(seed for _, seed, _ in instance_results)
+        }
+        for seed, run_id in run_ids.items():
+            cmd_parts = build_solver_cmd(params, config.timeout_s, seed)
+            cur.execute("""
+                INSERT INTO runs (run_id, solver_version, git_commit, git_dirty,
+                    timestamp, timeout_s, tag, notes, cli_command)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (run_id) DO NOTHING
+            """, (run_id, solver_version, git_commit, git_dirty,
+                  timestamp, config.timeout_s,
+                  f"optuna-{study_name}-t{trial_number}",
+                  f"Optuna study={study_name} trial={trial_number} seed={seed}",
+                  " ".join(cmd_parts[1:])))  # skip solver binary path
 
         for inst_path, seed, result in instance_results:
             instance_hash = compute_instance_hash(inst_path)
@@ -202,19 +205,26 @@ def _record_trial_results(study_name, trial_number, params, instance_results, co
                 INSERT INTO results (run_id, instance_hash, status, time_s,
                     restarts, seed, peak_xl_max, final_dt, wall_clock_s,
                     cpu_time_s, num_vars, num_clauses, beta, gamma, delta,
-                    zeta, alpha_initial, alpha_up_mult, alpha_down_mult,
-                    alpha_interval)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    epsilon, zeta, alpha_initial, alpha_up_mult, alpha_down_mult,
+                    alpha_interval, xl_decay, restart_noise, restart_mode,
+                    strategy_used, preprocess_enabled)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                        %s,%s,%s,%s,%s,%s)
                 ON CONFLICT DO NOTHING
-            """, (run_id, instance_hash, result.get("status"),
+            """, (run_ids[seed], instance_hash, result.get("status"),
                   result.get("time_s"), result.get("restarts"), seed,
                   result.get("peak_xl_max"), result.get("final_dt"),
                   result.get("wall_clock_s"), result.get("cpu_time_s"),
                   result.get("num_vars"), result.get("num_clauses"),
                   params.get("beta"), params.get("gamma"), params.get("delta"),
-                  params.get("zeta"), params.get("alpha_initial"),
+                  params.get("epsilon"),
+                  # as reported by the solver when it chose zeta itself
+                  params.get("zeta", result.get("zeta")), params.get("alpha_initial"),
                   params.get("alpha_up_mult"), params.get("alpha_down_mult"),
-                  params.get("alpha_interval")))
+                  params.get("alpha_interval"), params.get("xl_decay"),
+                  params.get("restart_noise"), params.get("restart_mode"),
+                  params.get("strategy") or params.get("method"),
+                  params.get("preprocess")))
 
         conn.commit()
     except Exception as e:
@@ -299,6 +309,16 @@ def make_objective(config):
 # ---------------------------------------------------------------------------
 # Study creation
 # ---------------------------------------------------------------------------
+
+FINISHED = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED)
+
+
+def best_trial(study):
+    """The best completed trial, or None (`study.best_trial` raises then)."""
+    if any(t.state == optuna.trial.TrialState.COMPLETE for t in study.trials):
+        return study.best_trial
+    return None
+
 
 def create_sampler(config, worker_id=None):
     """Create Optuna sampler from campaign config.
@@ -413,7 +433,8 @@ class ProgressCallback:
                         if t.state == optuna.trial.TrialState.PRUNED])
         total = self.config.n_trials
 
-        best_val = study.best_value if study.best_trial else float("inf")
+        best = best_trial(study)
+        best_val = best.value if best else float("inf")
 
         status = "PRUNED" if trial.state == optuna.trial.TrialState.PRUNED else "COMPLETE"
         val_str = f"{trial.value:.2f}" if trial.value is not None else "N/A"
@@ -484,11 +505,10 @@ def dry_run(config):
 
 def validate_best(config, study):
     """Run the best trial configuration with full timeout and all seeds."""
-    if not study.best_trial:
+    best = best_trial(study)
+    if best is None:
         print("No completed trials found.", file=sys.stderr)
         return
-
-    best = study.best_trial
     print(f"\n=== VALIDATING BEST TRIAL #{best.number} (PAR-2={best.value:.2f}) ===\n")
     print("Best parameters:")
     for k, v in sorted(best.params.items()):
@@ -703,7 +723,8 @@ def main():
     if args.db_url:
         _benchmarks_db_url_override = args.db_url
     study = create_study(config, db_url_override=args.db_url, worker_id=args.worker_id)
-    n_existing = len(study.trials)
+    # Trials that failed or were cut off by a lost VM do not use up the budget
+    n_existing = sum(t.state in FINISHED for t in study.trials)
     worker_tag = f" (worker={args.worker_id})" if args.worker_id else ""
     if n_existing > 0:
         print(f"Resuming study '{config.study_name}' with {n_existing} existing trials.{worker_tag}",
@@ -727,7 +748,12 @@ def main():
 
         objective = make_objective(config)
         callback = ProgressCallback(config)
-        callbacks = [callback]
+        # Stop when the study has its trials, whichever workers ran them:
+        # `n_trials` below counts this worker's alone.
+        callbacks = [
+            callback,
+            optuna.study.MaxTrialsCallback(config.n_trials, states=FINISHED),
+        ]
 
         # Note: RetryFailedTrialCallback removed — it caused retry loops where
         # pruned trials created new failed entries that got retried with the same

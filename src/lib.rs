@@ -1,13 +1,16 @@
 pub mod cdcl;
 pub mod dmm;
+pub mod finisher;
 pub mod formula;
 pub mod integrator;
 pub mod maxsat;
 pub mod parser;
 pub mod preprocess;
+pub mod route;
 pub mod solver;
 pub mod sparse;
 pub mod sparse_deriv;
-pub mod unsat_signal;
+pub mod symmetry;
 #[cfg(feature = "trace")]
 pub mod trace;
+pub mod unsat_signal;

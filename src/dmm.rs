@@ -73,6 +73,16 @@ impl Params {
     }
 }
 
+/// Start state for xorshift64. Zero is its fixed point: seed 0 used to give
+/// every voltage the value 1 and every restart the same noise.
+fn xorshift_state(seed: u64) -> u64 {
+    if seed == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        seed
+    }
+}
+
 /// DMM state: voltages and memory variables.
 #[derive(Clone)]
 pub struct DmmState {
@@ -117,7 +127,7 @@ impl DmmState {
 
     /// Generate random voltages in [-1, 1] using xorshift64.
     fn random_voltages(n: usize, seed: u64) -> Vec<f64> {
-        let mut rng_state = seed;
+        let mut rng_state = xorshift_state(seed);
         let mut rand_f64 = || -> f64 {
             rng_state ^= rng_state << 13;
             rng_state ^= rng_state >> 7;
@@ -161,7 +171,7 @@ impl DmmState {
         let m = formula.num_clauses();
 
         // Generate noise using xorshift64
-        let mut rng_state = seed;
+        let mut rng_state = xorshift_state(seed);
         let mut rand_f64 = || -> f64 {
             rng_state ^= rng_state << 13;
             rng_state ^= rng_state >> 7;
@@ -218,7 +228,7 @@ impl DmmState {
     ) {
         let m = formula.num_clauses();
 
-        let mut rng_state = seed;
+        let mut rng_state = xorshift_state(seed);
         let mut rand_f64 = || -> f64 {
             rng_state ^= rng_state << 13;
             rng_state ^= rng_state >> 7;
@@ -456,6 +466,17 @@ pub fn extract_assignment(v: &[f64]) -> Vec<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seed_zero_gives_varied_voltages_and_noise() {
+        let f = Formula::new(4, vec![vec![1, 2, 3, 4]]);
+        let mut state = DmmState::new(&f, 0, &Params::default());
+        assert!(state.v.iter().any(|&v| v < 0.9), "start {:?}", state.v);
+        state.warm_restart(&f, &[0.0; 4], 0, 0.5, 0.1);
+        assert!(state.v.iter().any(|&v| v != state.v[0]), "warm {:?}", state.v);
+        state.anti_phase_restart(&f, &[0.0; 4], 0, 0.1);
+        assert!(state.v.iter().any(|&v| v != state.v[0]), "anti-phase {:?}", state.v);
+    }
+
     #[test]
     fn test_rigidity_forms() {
         // One clause (x1 v x2 v x3); x_s = 0 so only the rigidity term acts, on the

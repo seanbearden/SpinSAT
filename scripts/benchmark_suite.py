@@ -18,10 +18,12 @@ import json
 import os
 import platform
 import re
-import resource
+import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import glob
 import uuid
@@ -135,6 +137,8 @@ def detect_git_info():
             capture_output=True, text=True, timeout=5,
             cwd=str(PROJECT_ROOT)
         ).stdout.strip()
+        if not commit:  # not a repository, e.g. on a tuning VM
+            return "unknown", False
 
         dirty_result = subprocess.run(
             ["git", "diff", "--quiet"],
@@ -395,14 +399,57 @@ def parse_solver_output(stdout, stderr=""):
     return status, assignment
 
 
+def run_timed(cmd, timeout):
+    """Run a command and measure it.
+
+    Returns (stdout, stderr, wall seconds, CPU seconds, timed out). The CPU time
+    is this process's own: the total over all children, which `getrusage` gives,
+    mixes in every other solver that ends meanwhile when several run at once.
+    """
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        start = time.monotonic()
+        proc = subprocess.Popen(cmd, stdout=out, stderr=err)
+        timed_out = threading.Event()
+
+        def stop():
+            timed_out.set()
+            proc.kill()
+
+        timer = threading.Timer(timeout, stop)
+        timer.start()
+        try:
+            _, wait_status, usage = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(wait_status)
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            timer.cancel()
+        wall_s = time.monotonic() - start
+        killed = timed_out.is_set() and proc.returncode == -signal.SIGKILL
+        out.seek(0)
+        err.seek(0)
+        return (
+            out.read().decode(errors="replace"),
+            err.read().decode(errors="replace"),
+            round(wall_s, 6),
+            round(usage.ru_utime + usage.ru_stime, 6),
+            killed,
+        )
+
+
 def verify_solution(cnf_path, solver_output_path):
     """Verify solution using the C checker."""
     if not CHECKER.exists():
         return "CHECKER_MISSING"
-    result = subprocess.run(
-        [str(CHECKER), cnf_path, solver_output_path],
-        capture_output=True, text=True, timeout=30
-    )
+    try:
+        result = subprocess.run(
+            [str(CHECKER), cnf_path, solver_output_path],
+            capture_output=True, text=True, timeout=300
+        )
+    except subprocess.TimeoutExpired:  # says nothing about the solver
+        return "UNKNOWN"
     if "OK" in result.stdout:
         return "VERIFIED"
     elif "FAIL" in result.stderr or "FAIL" in result.stdout:
@@ -423,68 +470,36 @@ def run_solver(solver_name, cnf_path, timeout):
     num_vars, num_clauses = get_instance_info(cnf_path)
     ratio = num_clauses / num_vars if num_vars > 0 else 0
 
-    start_wall = time.time()
-    start_rusage = resource.getrusage(resource.RUSAGE_CHILDREN)
     try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True,
-            timeout=timeout
-        )
-        wall_clock_s = round(time.time() - start_wall, 6)
-        end_rusage = resource.getrusage(resource.RUSAGE_CHILDREN)
-        cpu_time_s = round(
-            (end_rusage.ru_utime - start_rusage.ru_utime)
-            + (end_rusage.ru_stime - start_rusage.ru_stime), 6
-        )
-
-        status, assignment = parse_solver_output(result.stdout, result.stderr)
-
-        # Parse SpinSAT-specific stderr
-        stderr_info = {}
-        if solver_name == "spinsat":
-            stderr_info = parse_spinsat_stderr(result.stderr)
-
-        # Verify if SAT
-        verified = "N/A"
-        if status == "SATISFIABLE" and CHECKER.exists():
-            import tempfile
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as f:
-                f.write(result.stdout)
-                tmppath = f.name
-            verified = verify_solution(cnf_path, tmppath)
-            os.unlink(tmppath)
-
-        return {
-            "status": status,
-            "time_s": round(wall_clock_s, 4),
-            "wall_clock_s": wall_clock_s,
-            "cpu_time_s": cpu_time_s,
-            "verified": verified,
-            "num_vars": num_vars,
-            "num_clauses": num_clauses,
-            "ratio": round(ratio, 3),
-            **stderr_info,
-        }
-
-    except subprocess.TimeoutExpired:
-        wall_clock_s = round(time.time() - start_wall, 6)
-        end_rusage = resource.getrusage(resource.RUSAGE_CHILDREN)
-        cpu_time_s = round(
-            (end_rusage.ru_utime - start_rusage.ru_utime)
-            + (end_rusage.ru_stime - start_rusage.ru_stime), 6
-        )
-        return {
-            "status": "TIMEOUT",
-            "time_s": round(wall_clock_s, 4),
-            "wall_clock_s": wall_clock_s,
-            "cpu_time_s": cpu_time_s,
-            "verified": "N/A",
-            "num_vars": num_vars,
-            "num_clauses": num_clauses,
-            "ratio": round(ratio, 3),
-        }
+        stdout, stderr, wall_clock_s, cpu_time_s, timed_out = run_timed(cmd, timeout)
     except FileNotFoundError:
         return {"error": f"Solver not found: {config['cmd']}"}
+
+    status, _ = parse_solver_output(stdout, stderr)
+    verified = "N/A"
+    stderr_info = {}
+    if timed_out:
+        status = "TIMEOUT"
+    else:
+        if solver_name == "spinsat":
+            stderr_info = parse_spinsat_stderr(stderr)
+        if status == "SATISFIABLE" and CHECKER.exists():
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".txt") as f:
+                f.write(stdout)
+                f.flush()
+                verified = verify_solution(cnf_path, f.name)
+
+    return {
+        "status": status,
+        "time_s": round(wall_clock_s, 4),
+        "wall_clock_s": wall_clock_s,
+        "cpu_time_s": cpu_time_s,
+        "verified": verified,
+        "num_vars": num_vars,
+        "num_clauses": num_clauses,
+        "ratio": round(ratio, 3),
+        **stderr_info,
+    }
 
 
 def run_solver_with_args(cmd_list, cnf_path, timeout, parse_stderr=True):
@@ -505,55 +520,28 @@ def run_solver_with_args(cmd_list, cnf_path, timeout, parse_stderr=True):
     num_vars, num_clauses = get_instance_info(cnf_path)
     ratio = num_clauses / num_vars if num_vars > 0 else 0
 
-    start_wall = time.time()
-    start_rusage = resource.getrusage(resource.RUSAGE_CHILDREN)
     try:
-        result = subprocess.run(
-            full_cmd, capture_output=True, text=True,
-            timeout=timeout
-        )
-        wall_clock_s = round(time.time() - start_wall, 6)
-        end_rusage = resource.getrusage(resource.RUSAGE_CHILDREN)
-        cpu_time_s = round(
-            (end_rusage.ru_utime - start_rusage.ru_utime)
-            + (end_rusage.ru_stime - start_rusage.ru_stime), 6
-        )
-
-        status, assignment = parse_solver_output(result.stdout, result.stderr)
-
-        stderr_info = {}
-        if parse_stderr:
-            stderr_info = parse_spinsat_stderr(result.stderr)
-
-        return {
-            "status": status,
-            "time_s": round(wall_clock_s, 4),
-            "wall_clock_s": wall_clock_s,
-            "cpu_time_s": cpu_time_s,
-            "num_vars": num_vars,
-            "num_clauses": num_clauses,
-            "ratio": round(ratio, 3),
-            **stderr_info,
-        }
-
-    except subprocess.TimeoutExpired:
-        wall_clock_s = round(time.time() - start_wall, 6)
-        end_rusage = resource.getrusage(resource.RUSAGE_CHILDREN)
-        cpu_time_s = round(
-            (end_rusage.ru_utime - start_rusage.ru_utime)
-            + (end_rusage.ru_stime - start_rusage.ru_stime), 6
-        )
-        return {
-            "status": "TIMEOUT",
-            "time_s": round(wall_clock_s, 4),
-            "wall_clock_s": wall_clock_s,
-            "cpu_time_s": cpu_time_s,
-            "num_vars": num_vars,
-            "num_clauses": num_clauses,
-            "ratio": round(ratio, 3),
-        }
+        stdout, stderr, wall_clock_s, cpu_time_s, timed_out = run_timed(full_cmd, timeout)
     except FileNotFoundError:
         return {"error": f"Solver not found: {full_cmd[0]}"}
+
+    status, _ = parse_solver_output(stdout, stderr)
+    stderr_info = {}
+    if timed_out:
+        status = "TIMEOUT"
+    elif parse_stderr:
+        stderr_info = parse_spinsat_stderr(stderr)
+
+    return {
+        "status": status,
+        "time_s": round(wall_clock_s, 4),
+        "wall_clock_s": wall_clock_s,
+        "cpu_time_s": cpu_time_s,
+        "num_vars": num_vars,
+        "num_clauses": num_clauses,
+        "ratio": round(ratio, 3),
+        **stderr_info,
+    }
 
 
 def collect_instances(suite_name=None, instance_patterns=None):
@@ -652,11 +640,14 @@ def save_results(results, suite_name="custom"):
     return fpath
 
 
-def update_competition_best(conn):
-    """Update competition_best table for all benchmarked instances."""
-    cursor = conn.cursor()
+def update_competition_best(cursor):
+    """Add or improve the best official time of every benchmarked instance.
+
+    A stored time is only replaced by a faster one: the results it came from may
+    be in the archive by now. Returns the number of rows changed.
+    """
     cursor.execute("""
-        INSERT OR REPLACE INTO competition_best
+        INSERT INTO competition_best
             (instance_hash, best_solver, best_time_s, competition, timeout_s)
         SELECT
             cr.instance_hash,
@@ -666,12 +657,18 @@ def update_competition_best(conn):
             5000
         FROM competition_results cr
         WHERE cr.status IN ('SAT', 'SATISFIABLE')
+          AND cr.time_s IS NOT NULL
           AND cr.instance_hash IN (SELECT DISTINCT instance_hash FROM results)
         GROUP BY cr.instance_hash
+        ON CONFLICT (instance_hash) DO UPDATE SET
+            best_solver = excluded.best_solver,
+            best_time_s = excluded.best_time_s,
+            competition = excluded.competition,
+            timeout_s = excluded.timeout_s
+        WHERE competition_best.best_time_s IS NULL
+           OR excluded.best_time_s < competition_best.best_time_s
     """)
-    updated = cursor.rowcount
-    if updated > 0:
-        print(f"  Updated {updated} rows in competition_best")
+    return cursor.rowcount
 
 
 def record_to_db(results, solver_name, run_metadata):
@@ -783,11 +780,32 @@ def record_to_db(results, solver_name, run_metadata):
         recorded += 1
 
     # Update competition_best for newly benchmarked instances
-    update_competition_best(conn)
+    updated = update_competition_best(cursor)
+    if updated > 0:
+        print(f"  Updated {updated} rows in competition_best")
 
     conn.commit()
     conn.close()
     return recorded
+
+
+SOLVED = ("SATISFIABLE", "UNSATISFIABLE")
+
+
+def par2(records, timeout_s):
+    """PAR-2: solve time, or twice the limit when unsolved.
+
+    Score result records (dicts with `status`, `time_s` and maybe `verified`).
+
+    Anything but a right answer costs `2 * timeout_s`. That includes UNKNOWN: a
+    solver that gives up early must not score better than one that keeps trying.
+    """
+    return sum(
+        r["time_s"]
+        if r.get("status") in SOLVED and r.get("verified") != "WRONG"
+        else 2 * timeout_s
+        for r in records
+    )
 
 
 def print_summary(results):
@@ -807,12 +825,14 @@ def print_summary(results):
         total_time = 0
         times = []
         total = 0
+        records = []
 
         for inst in results["instances"]:
             r = inst.get(solver_name, {})
             if "error" in r:
                 continue
             total += 1
+            records.append(r)
             if r.get("status") == "SATISFIABLE":
                 solved += 1
                 total_time += r["time_s"]
@@ -837,14 +857,29 @@ def print_summary(results):
             print(f"  Total:    {total_time:.2f}s")
 
             # PAR-2 score
-            par2 = total_time + timeouts * 2 * results["timeout_s"]
-            print(f"  PAR-2:    {par2:.2f}")
+            print(f"  PAR-2:    {par2(records, results['timeout_s']):.2f}")
         print()
+
+
+def missing_instances(expected, results):
+    """Names of the requested puzzles that have no result."""
+    done = {inst["instance"] for inst in results["instances"]}
+    return sorted({Path(p).name.removesuffix(".xz") for p in expected} - done)
 
 
 def cloud_run(args, instances, suite_name):
     """Run benchmarks on a GCP instance under competition-faithful conditions."""
     from cloud_benchmark import CloudBenchmark
+
+    # Everything lands in one directory on the VM, so a second file with the same
+    # name would replace the first and its time would be filed under both.
+    names = [Path(p).name for p in instances]
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    if repeated:
+        print(f"Error: several files are called {repeated[0]}"
+              + (f" (and {len(repeated) - 1} more names repeat)" if len(repeated) > 1 else ""))
+        print("Rename them to <GBD hash>-<name>.cnf, or run them separately.")
+        return
 
     cb = CloudBenchmark(
         zone=args.cloud_zone,
@@ -887,20 +922,34 @@ def cloud_run(args, instances, suite_name):
     except KeyboardInterrupt:
         print(f"\nInterrupted! Worker continues on VM: {cb.instance_name}")
         print(f"  Results uploading to: {cb.gcs_results_uri}")
-        print(f"  Recover results: python3 scripts/benchmark_suite.py --cloud-recover {cb.instance_name} --cloud-zone {cb.zone}")
+        print(f"  Recover results: python3 scripts/benchmark_suite.py --cloud-recover {cb.instance_name} --cloud-zone {cb.zone} --timeout {args.timeout}")
         print(f"  Delete manually: gcloud compute instances delete {cb.instance_name} --zone {cb.zone} --project {cb.project}")
         return
     except Exception as e:
         print(f"\nError: {e}")
         print(f"  VM kept alive for recovery: {cb.instance_name}")
         print(f"  Results uploading to: {cb.gcs_results_uri}")
-        print(f"  Recover: python3 scripts/benchmark_suite.py --cloud-recover {cb.instance_name} --cloud-zone {cb.zone}")
+        print(f"  Recover: python3 scripts/benchmark_suite.py --cloud-recover {cb.instance_name} --cloud-zone {cb.zone} --timeout {args.timeout}")
         print(f"  Delete:  gcloud compute instances delete {cb.instance_name} --zone {cb.zone} --project {cb.project} --quiet")
         print(f"  NOTE: VM incurs cost until deleted! Auto-shutdown safety net: {cb.max_hours}h")
         return
 
-    # Success — notify completion and delete VM
-    cb.notify_completion(results, success=True)
+    # A puzzle without a result is not "not run": it may be the one that was
+    # still unsolved when the VM went away. Never record such a run as whole.
+    missing = missing_instances(instances, results)
+    cb.notify_completion(results, success=not missing)
+    if missing:
+        fpath = save_results(results, f"{suite_name}_PARTIAL")
+        print_summary(results)
+        print(f"INCOMPLETE: {len(missing)} of {len(instances)} puzzles have no result, "
+              f"e.g. {missing[0]}")
+        print(f"  Partial results saved to: {fpath} (not recorded)")
+        print(f"  VM kept, it may still be working: {cb.instance_name}")
+        print(f"  Recover: python3 scripts/benchmark_suite.py --cloud-recover {cb.instance_name}"
+              f" --cloud-zone {cb.zone} --timeout {args.timeout}")
+        print(f"  Run the rest: add --retry-incomplete {fpath}")
+        print(f"  Delete:  gcloud compute instances delete {cb.instance_name} --zone {cb.zone} --project {cb.project} --quiet")
+        return
     cb.delete_instance()
 
     # Save in standard format
@@ -911,7 +960,8 @@ def cloud_run(args, instances, suite_name):
     # Record to DB if --record
     if args.record:
         env = results.get("environment", {})
-        solver_version = detect_solver_version(
+        # What ran is the binary on the VM, not the one built here
+        solver_version = env.get("solver_version") or detect_solver_version(
             str(PROJECT_ROOT / "target" / "release" / "spinsat")
         )
         git_commit, git_dirty = detect_git_info()
@@ -956,7 +1006,7 @@ def main():
                         help="Specific CNF files or glob patterns")
     parser.add_argument("--solver", action="append", dest="solvers",
                         help="Solver(s) to benchmark (can repeat)")
-    parser.add_argument("--timeout", type=int, default=60,
+    parser.add_argument("--timeout", type=int,
                         help="Timeout per instance in seconds (default: 60)")
     parser.add_argument("--tag", default="",
                         help="Tag for this run (e.g., 'v0.1', 'after-rk4')")
@@ -1030,14 +1080,15 @@ def main():
         return
 
     if getattr(args, "cloud_recover", None):
+        if args.timeout is None:
+            parser.error("--cloud-recover needs the run's own --timeout: PAR-2 depends on it")
         from cloud_benchmark import CloudBenchmark
         cb = CloudBenchmark(
             zone=args.cloud_zone,
             results_bucket=args.cloud_results_bucket,
             project=args.cloud_project,
         )
-        cb.instance_name = args.cloud_recover
-        cb._instance_created = True
+        cb.attach(args.cloud_recover)
         run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
         try:
             results = cb.recover_results(
@@ -1054,6 +1105,9 @@ def main():
             print(f"Recovery failed: {e}")
             print(f"VM: {cb.instance_name} (zone: {cb.zone})")
         return
+
+    if args.timeout is None:
+        args.timeout = 60
 
     solvers = args.solvers or ["spinsat"]
     suite_name = args.suite or "custom"
@@ -1077,7 +1131,7 @@ def main():
             partial = json.load(f)
         completed = {inst["instance"] for inst in partial.get("instances", [])}
         all_instances = collect_instances(args.suite, args.instances)
-        instances = [p for p in all_instances if os.path.basename(p) not in completed]
+        instances = [p for p in all_instances if os.path.basename(p).removesuffix(".xz") not in completed]
         print(f"Retry mode: {len(completed)} complete, {len(instances)} remaining")
         if not instances:
             print("All instances already complete!")

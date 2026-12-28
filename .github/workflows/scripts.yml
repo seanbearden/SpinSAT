@@ -1,0 +1,33 @@
+name: Scripts
+
+on:
+  push:
+    branches: [main]
+    paths: ['scripts/**', 'docs/dashboard-data/**', '.github/workflows/scripts.yml']
+  pull_request:
+    branches: [main]
+    paths: ['scripts/**', 'docs/dashboard-data/**', '.github/workflows/scripts.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: pip install numpy optuna psycopg2-binary pyyaml
+      - run: python -m unittest discover scripts
+        env:
+          SPINSAT_TEST_DB_URL: host=localhost user=postgres dbname=postgres

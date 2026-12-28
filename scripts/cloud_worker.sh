@@ -156,7 +156,7 @@ run_worker() {
         # Parse CNF header for vars/clauses
         local num_vars=0 num_clauses=0
         local p_line
-        p_line=$(grep "^p cnf" "$cnf_path" | head -1)
+        p_line=$(grep -m1 "^p[[:space:]]*cnf" "$cnf_path" || true)
         if [ -n "$p_line" ]; then
             num_vars=$(echo "$p_line" | awk '{print $3}')
             num_clauses=$(echo "$p_line" | awk '{print $4}')
@@ -168,7 +168,7 @@ run_worker() {
         local restart_strategy="null" preprocessing="null"
         if [ -f "$err_file" ]; then
             local strat_line
-            strat_line=$(grep "strategy=" "$err_file" 2>/dev/null || true)
+            strat_line=$(grep -m1 "strategy=" "$err_file" 2>/dev/null || true)
             if [ -n "$strat_line" ]; then
                 strategy=$(echo "$strat_line" | sed -n 's/.*strategy=\([^,]*\),.*/\1/p')
                 zeta=$(echo "$strat_line" | sed -n 's/.*zeta=\([^,]*\),.*/\1/p')
@@ -178,7 +178,7 @@ run_worker() {
                 [ -n "$seed" ] || seed="null"
             fi
             local solved_line
-            solved_line=$(grep "Solved after" "$err_file" 2>/dev/null || true)
+            solved_line=$(grep -m1 "Solved after" "$err_file" 2>/dev/null || true)
             if [ -n "$solved_line" ]; then
                 restarts=$(echo "$solved_line" | sed -n 's/.*Solved after \([0-9]*\) restarts.*/\1/p')
                 method_used=$(echo "$solved_line" | sed -n 's/.*using \([^ ]*\).*/\1/p')
@@ -189,10 +189,10 @@ run_worker() {
 
             # peak_xl_max and final_dt
             local pxl
-            pxl=$(grep "peak_xl_max:" "$err_file" 2>/dev/null | sed -n 's/.*peak_xl_max: *\([^ ]*\).*/\1/p' || true)
+            pxl=$(grep "peak_xl_max:" "$err_file" 2>/dev/null | tail -1 | sed -n 's/.*peak_xl_max: *\([^ ]*\).*/\1/p' || true)
             [ -n "$pxl" ] && peak_xl_max="$pxl"
             local fdt
-            fdt=$(grep "final_dt:" "$err_file" 2>/dev/null | sed -n 's/.*final_dt: *\([^ ]*\).*/\1/p' || true)
+            fdt=$(grep "final_dt:" "$err_file" 2>/dev/null | tail -1 | sed -n 's/.*final_dt: *\([^ ]*\).*/\1/p' || true)
             [ -n "$fdt" ] && final_dt="$fdt"
 
             # CaDiCaL handoffs
@@ -222,7 +222,7 @@ run_worker() {
 
             # Preprocessing summary
             local preproc_line
-            preproc_line=$(grep "unit_prop=" "$err_file" 2>/dev/null || true)
+            preproc_line=$(grep -m1 "unit_prop=" "$err_file" 2>/dev/null || true)
             if [ -n "$preproc_line" ]; then
                 # Extract non-zero techniques
                 local techniques=""
@@ -314,8 +314,15 @@ echo "All workers finished."
 
 # Final merge
 merge_results "$RESULTS_FILE"
-echo "completed" > "$STATUS_FILE"
-echo "Results written to $RESULTS_FILE ($TOTAL instances)"
+# `wait` hides a worker that died, and with it the rest of its queue
+DONE=$(find "$RESULTS_DIR" -name "*.json" -type f | wc -l)
+if [ "$DONE" -eq "$TOTAL" ]; then
+    echo "completed" > "$STATUS_FILE"
+else
+    echo "incomplete" > "$STATUS_FILE"
+    echo "WARNING: only $DONE of $TOTAL instances have a result"
+fi
+echo "Results written to $RESULTS_FILE ($DONE instances)"
 
 # Final GCS upload (blocking — ensure results are durable before exit)
 if [ -n "$GCS_RESULTS_URI" ]; then

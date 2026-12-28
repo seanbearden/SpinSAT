@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.16](https://github.com/seanbearden/SpinSAT/compare/v0.5.15...v0.5.16) - 2026-12-28
+
+### Added
+
+- add near-miss finisher (PAWS from the dynamics' near-solutions), off by default
+- merge --spinsat-cap into the symmetry stage and add its measurements
+- *(proofs)* machine-checked step-floor trap of the Euler step on a satisfiable formula
+- add --spinsat-cap, end-to-end tests and measured results for spinsat-hybrid
+- break symmetry with satsuma before Kissat in the hybrid entry
+- *(proofs)* weighted core bound, no trap on pure formulas, satisfiable trap search
+- prove memory grows without bound on formulas with a small unsatisfiable core
+- prove what memory balance rules out for never-solving orbits below the cap
+- prove the long-term memory balance identities in Lean
+- add Kissat + SpinSAT portfolio (spinsat-hybrid) with a random-formula router
+
+### Fixed
+
+- *(scripts)* move six results to the puzzle that was really run
+- *(scripts)* stop losing, mislabelling and overwriting benchmark results
+- *(trace)* make files with restarts or memory records readable
+- give the finisher's solved attempt its best voltages after merging main
+- *(scripts)* count UNKNOWN in PAR-2 and read step counts in perf_compare
+- proofs about the input, restarts from the best voltages, no silent defaults
+
+### Other
+
+- Merge pull request #74 from seanbearden/claude/project-thread-m7flkl
+- Merge pull request #79 from seanbearden/claude/project-thread-azhiqd
+- *(trace)* cover how the solver closes a trace file
+- Merge remote-tracking branch 'origin/main' into claude/project-thread-azhiqd
+- Merge pull request #75 from seanbearden/claude/unsolved-orbits-1798411527
+- Merge pull request #73 from seanbearden/claude/memory-balance-1798410141
+- check the code's memory cap on Barthel and q-hidden at n=1000-2000
+- verify the capped-memory limit cycle and scan large formulas at large caps
+- add periodic-orbit obstruction proof and limit-cycle search
+- add machine-checked Lean proofs of the DMM dynamics
+
 ## [0.5.15](https://github.com/seanbearden/SpinSAT/compare/v0.5.14...v0.5.15) - 2026-12-27
 
 ### Added

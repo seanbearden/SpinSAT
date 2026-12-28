@@ -8,6 +8,11 @@ import SpinSATProofs.Divergence
 import SpinSATProofs.Periodic
 import SpinSATProofs.Balance
 import SpinSATProofs.Unsolved
+import SpinSATProofs.Core
+import SpinSATProofs.WCore
+import SpinSATProofs.Pure
+import SpinSATProofs.Floor
+import SpinSATProofs.Reduction
 
 #print axioms SpinSAT.Cm_mem_Icc
 #print axioms SpinSAT.stop_sound
@@ -41,3 +46,26 @@ import SpinSATProofs.Unsolved
 #print axioms SpinSAT.no_unsolved_periodic
 #print axioms SpinSAT.solve_or_cap_time
 #print axioms SpinSAT.euler_periodic_xs_touches_zero
+#print axioms SpinSAT.sum_Cm_ge_of_vertices
+#print axioms SpinSAT.sum_Cm_ge_of_violations
+#print axioms SpinSAT.euler_core_growth
+#print axioms SpinSAT.core_memory_unbounded
+#print axioms SpinSAT.wsum_Cm_ge_of_vertices
+#print axioms SpinSAT.euler_wcore_growth
+#print axioms SpinSAT.push_sign
+#print axioms SpinSAT.push_violated
+#print axioms SpinSAT.pure_no_trap
+#print axioms SpinSAT.pure_unsolved_steps
+#print axioms SpinSAT.Fp_satisfiable
+#print axioms SpinSAT.floor_trap
+#print axioms SpinSAT.PA_nonempty
+#print axioms SpinSAT.reduce_step
+#print axioms SpinSAT.reduce_iterate
+#print axioms SpinSAT.same_inv_same_run
+#print axioms SpinSAT.inv_qmap
+#print axioms SpinSAT.inv_lmap
+#print axioms SpinSAT.inv_eq_orbit
+#print axioms SpinSAT.qmap_same_run
+#print axioms SpinSAT.inv_injective_defaults
+#print axioms SpinSAT.field_gap
+#print axioms SpinSAT.three_numbers_not_enough

@@ -16,17 +16,15 @@ def run_solver(solver, instance, seed=1, timeout=60, method="euler"):
             capture_output=True, text=True, timeout=timeout + 5
         )
         elapsed = time.time() - start
-        # Extract step count from stderr
+        # "c steps: 1234" counts every step of the run, over all restarts
         steps = "?"
         for line in result.stderr.splitlines():
-            if "Solved" in line:
-                # "c Solved after N restarts, step XXXX (t=...)"
-                parts = line.split("step ")
-                if len(parts) > 1:
-                    steps = parts[1].split(" ")[0]
-            elif "Restart" in line:
-                steps = "restart"
-        status = "SAT" if "SATISFIABLE" in result.stdout else "T/O"
+            if line.startswith("c steps:"):
+                steps = line.split(":")[1].strip()
+        answers = {"s SATISFIABLE": "SAT", "s UNSATISFIABLE": "UNSAT"}
+        status = next(
+            (answers[line] for line in result.stdout.splitlines() if line in answers), "T/O"
+        )
         return elapsed, status, steps
     except subprocess.TimeoutExpired:
         return timeout, "T/O", "?"

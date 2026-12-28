@@ -1,0 +1,68 @@
+Kissat appends to the proof file instead of overwriting it, so that Satsuma's
+steps stay in front of Kissat's own. The caller has to empty the file first.
+kissat_open_to_append_file is taken from the Kissat 4.0.4 that the authors of
+satsuma-iter-kissat entered in SAT Competition 2026 (MIT licence).
+
+--- a/src/file.c
++++ b/src/file.c
+@@ -313,3 +313,39 @@
+     fclose (file->file);
+   file->file = 0;
+ }
++
++bool kissat_open_to_append_file (file *file, const char *path) {
++#if defined(KISSAT_HAS_COMPRESSION) && !defined(SAFE)
++#define WRITE_PIPE(SUFFIX, CMD) \
++  do { \
++    if (kissat_has_suffix (path, SUFFIX)) { \
++      if (SUFFIX[1] == '7' && kissat_file_readable (path) && \
++          unlink (path)) \
++        return false; \
++      file->file = write_pipe (CMD, path); \
++      if (!file->file) \
++        return false; \
++      file->close = true; \
++      file->reading = false; \
++      file->compressed = true; \
++      file->path = path; \
++      file->bytes = 0; \
++      return true; \
++    } \
++  } while (0)
++  WRITE_PIPE (".bz2", "bzip2 -c > %s");
++  WRITE_PIPE (".gz", "gzip -c > %s");
++  WRITE_PIPE (".lzma", "lzma -c > %s");
++  WRITE_PIPE (".7z", "7z a -si %s 2>/dev/null");
++  WRITE_PIPE (".xz", "xz -c > %s");
++#endif
++  file->file = fopen (path, "a");
++  if (!file->file)
++    return false;
++  file->close = true;
++  file->reading = false;
++  file->compressed = false;
++  file->path = path;
++  file->bytes = 0;
++  return true;
++}
+--- a/src/file.h
++++ b/src/file.h
+@@ -31,6 +31,7 @@
+ 
+ bool kissat_open_to_read_file (file *, const char *path);
+ bool kissat_open_to_write_file (file *, const char *path);
++bool kissat_open_to_append_file (file *, const char *path);
+ 
+ void kissat_close_file (file *);
+ 
+--- a/src/application.c
++++ b/src/application.c
+@@ -673,7 +673,7 @@
+   if (!strcmp (path, "-")) {
+     binary = false;
+     kissat_write_already_open_file (file, stdout, "<stdout>");
+-  } else if (!kissat_open_to_write_file (file, path))
++  } else if (!kissat_open_to_append_file (file, path))
+     ERROR ("failed to open and write proof to '%s'", path);
+   else if (application->binary < 0)
+     binary = false;

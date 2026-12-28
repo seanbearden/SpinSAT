@@ -8,3 +8,8 @@ import SpinSATProofs.Divergence
 import SpinSATProofs.Periodic
 import SpinSATProofs.Balance
 import SpinSATProofs.Unsolved
+import SpinSATProofs.Core
+import SpinSATProofs.WCore
+import SpinSATProofs.Pure
+import SpinSATProofs.Floor
+import SpinSATProofs.Reduction
