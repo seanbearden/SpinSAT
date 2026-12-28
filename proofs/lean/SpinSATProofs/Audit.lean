@@ -11,6 +11,7 @@ import SpinSATProofs.Unsolved
 import SpinSATProofs.Core
 import SpinSATProofs.WCore
 import SpinSATProofs.Pure
+import SpinSATProofs.Floor
 
 #print axioms SpinSAT.Cm_mem_Icc
 #print axioms SpinSAT.stop_sound
@@ -54,3 +55,6 @@ import SpinSATProofs.Pure
 #print axioms SpinSAT.push_violated
 #print axioms SpinSAT.pure_no_trap
 #print axioms SpinSAT.pure_unsolved_steps
+#print axioms SpinSAT.Fp_satisfiable
+#print axioms SpinSAT.floor_trap
+#print axioms SpinSAT.PA_nonempty

@@ -13,7 +13,7 @@ lake env lean SpinSATProofs/Audit.lean   # prints the axioms of each main theore
 ```
 
 No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Quot.sound]`
-(Lean's standard three) for all 42 main theorems.
+(Lean's standard three) for all 45 main theorems.
 
 ## Model as formalised
 
@@ -49,6 +49,7 @@ No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Q
 | Core | `euler_core_growth`, `core_memory_unbounded` | for any trajectory in the box (whatever moves the voltages) with the code's `x_l` step: if every assignment violates at least `K` clauses of `s` and `|s|δ < K`, the memory of `s` grows at least as `α(K - |s|δ)t`, so it is unbounded on every run. With `δ = 1/20`, `K = 1`: any formula containing an unsatisfiable set of fewer than 20 clauses | proved |
 | WCore | `wsum_Cm_ge_of_vertices`, `euler_wcore_growth` | the same with clause weights `w ≥ 0`: if `Σ w_m C_m ≥ K` at every vertex, the weighted memory grows at least as `α(K - δΣw)t`. With `Σw = 1` the best `K` is the LP value `val(F) = max_w min_a Σ w_m [a violates m]`, so memory is unbounded on every run whenever `val(F) > δ`, whatever the number of clauses | proved |
 | Pure | `push_sign`, `push_violated`, `pure_no_trap`, `pure_unsolved_steps` | on a pure formula (each variable has one polarity) under the code's clamped Euler step, any step sizes, any `x_s ∈ [0,1]`, `x_l ≥ 1`, `ζ ≥ 0`, rigidity `C²`: `Φ = Σ s_i v_i` never decreases and rises by `min(dt/4, 1)` in every unsolved step, so `Σ_unsolved min(dt/4,1) ≤ 2n`; with `dt ≥ 2^-7`, at most `1024 n` unsolved steps on every run | proved |
+| Floor | `Fp_satisfiable`, `floor_trap`, `PA_nonempty` | counterexample for the code's step: on the satisfiable `(¬y₁ ∨ ¬y₂ ∨ y₃) ∧ (y₁ ∨ y₂ ∨ ¬y₃)`, from every state with `v = (1,1,-1)`, the violated clause's `x_s ≥ 0.95`, the other's `x_s = 1` and both `x_l ≥ 600`, SpinSAT's Euler step with its floor `dt ≥ 2^-7` alternates forever between `(1,1,-1)` and `(-1,-1,1)` and never solves (code parameters, any `ζ ≥ 0`, cap `≥ 601`, gradient scale `κ ≥ 1/2`, any holding literal at ties) | proved |
 
 ### The memory identities behind the large-size theory
 
@@ -120,7 +121,13 @@ that had not solved after 5·10⁶ steps. `sat_trap_classify.py` sorts them:
   bound but the run never solves. 104 of these started at `x_l = 1000`, 3 from `x_l = 1` with `v`
   near 0. All 107 solve with fixed steps `2^-10` and `2^-13`. So the floor, not the dynamics, can
   trap SpinSAT once memory passes about 256; a cap on `dt·max|v̇|` (shrink `dt` below the floor, or
-  clip the step) would remove it. Not yet tested in the Rust solver.
+  clip the step) would remove it. `Floor.lean` proves the trap for the code's step on a whole
+  region of states. In the Rust solver's own `euler_step` the same start (`x_l = 1000`) traps 3 of 5
+  seeds. On hard planted formulas it hardly arises: Barthel and q-hidden at n = 1000 to 2000 sit at
+  the floor in at most 31 of 300k steps, and q-hidden n = 1000 in 0.25 to 2.3% of steps over 1.2M
+  steps, never with a corner-to-corner jump; and the full solver with `--dt-min 2^-10` solved 4 of 18
+  against 5 of 18 for the default at 300 s each (6 q-hidden n = 1000 formulas, 3 seeds). So no
+  solver change is proposed.
 - **Exact symmetric starts (40 runs): measure-zero invariant sets.** Starting exactly at `v = 0` on a
   formula that a sign flip or a variable swap maps to itself, the symmetry keeps the voltages (or
   some of them) at 0, every clause sits at `C = 1/2` or below and memory grows without bound, at every
