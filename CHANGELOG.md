@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.23](https://github.com/seanbearden/SpinSAT/compare/v0.5.22...v0.5.23) - 2026-12-28
+
+### Other
+
+- do each block of clauses in fewer instructions, same bits
+- read voltages with plain loads where gathers are slow
+
 ## [0.5.22](https://github.com/seanbearden/SpinSAT/compare/v0.5.21...v0.5.22) - 2026-12-28
 
 ### Other
