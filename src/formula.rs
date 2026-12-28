@@ -18,6 +18,9 @@ pub struct Formula {
     /// Each variable's occurrences, for the kernel's variable-by-variable sums.
     /// Built on first use and dropped when a clause is added.
     by_variable: std::sync::OnceLock<Option<crate::kernel::ByVariable>>,
+    /// Which blocks of consecutive clauses share no variable, for the kernel's
+    /// clause-by-clause sums. Built on first use and dropped when a clause is added.
+    free_blocks: std::sync::OnceLock<crate::kernel::FreeBlocks>,
     /// Where each clause sits for the fast kernel (`crate::fast`), which is
     /// off by default. Built on first use and dropped when a clause is added.
     fast: std::sync::OnceLock<Option<crate::fast::FastLayout>>,
@@ -47,6 +50,7 @@ impl Formula {
             packed: Vec::with_capacity(total),
             runs: Vec::new(),
             by_variable: std::sync::OnceLock::new(),
+            free_blocks: std::sync::OnceLock::new(),
             fast: std::sync::OnceLock::new(),
         };
         formula.starts.push(0);
@@ -105,6 +109,7 @@ impl Formula {
     /// derivative kernel reads voltages by these indices without a bounds check.
     pub fn add_clause(&mut self, raw_clause: &[i32]) {
         self.by_variable.take();
+        self.free_blocks.take();
         self.fast.take();
         let first = self.lits.len();
         for &lit in raw_clause {
@@ -160,6 +165,12 @@ impl Formula {
             .as_ref()
     }
 
+    /// Which blocks of four and of eight consecutive clauses share no
+    /// variable, for the derivative kernel.
+    pub(crate) fn free_blocks(&self) -> &crate::kernel::FreeBlocks {
+        self.free_blocks.get_or_init(|| crate::kernel::FreeBlocks::build(self))
+    }
+
     /// The fast kernel's layout of this formula, built on first use. None
     /// for a formula too large for its 32-bit indices.
     pub fn fast_layout(&self) -> Option<&crate::fast::FastLayout> {
@@ -174,6 +185,7 @@ impl Formula {
             + self.starts.len() * 8
             + self.runs.len() * std::mem::size_of::<Run>()
             + self.by_variable.get().and_then(Option::as_ref).map_or(0, |t| t.heap_bytes())
+            + self.free_blocks.get().map_or(0, |t| t.heap_bytes())
             + self.fast.get().and_then(Option::as_ref).map_or(0, |t| t.heap_bytes())
     }
 

@@ -12,8 +12,8 @@
 //! * each floating-point operation is the one the plain loop performs, in the
 //!   same order within a clause (no fused multiply-add, no reassociation);
 //! * the per-clause work is independent, so doing several clauses at once changes
-//!   nothing; only the sums into `dv` depend on order, and those are always added
-//!   one clause after another, in clause order;
+//!   nothing; only the sums into `dv` depend on order, and each variable's terms
+//!   are always added in clause order;
 //! * multiplying by a polarity of +1 or -1 is replaced by flipping the sign bit,
 //!   which is exact for every number that is not NaN (the state is never NaN:
 //!   every term is finite and bounded by the cap on `x_l`);
@@ -22,16 +22,19 @@
 //!   bit for bit for every `x`.
 //!
 //! The sums into `dv` can be formed in two ways (`Sums`). `ByClause` walks the
-//! clauses and adds each term to its variable, as the plain loop does.
+//! clauses and adds each term to its variable, as the plain loop does; a block
+//! of clauses that names no variable twice (`FreeBlocks`) does all its additions
+//! at once, because each goes to a different entry of `dv`.
 //! `ByVariable` first writes every literal's two terms to a buffer, then walks
 //! the variables and adds up each one's terms. A variable's terms are added in
 //! clause order either way, starting from 0.0, so its sum has the same bits;
 //! only the order in which different variables are visited changes, and they
-//! do not interact. With the AVX-512 kernel `ByVariable` takes about a quarter
-//! less time per clause while the buffer stays in cache, because the processor
-//! can run eight variables' sums side by side instead of waiting on stores to
-//! `dv`. It is slower with the other kernels and on large formulas, so
-//! `Sums::best` picks it only where it was measured faster.
+//! do not interact. Where few blocks are free, `ByVariable` takes about a quarter
+//! less time per clause with the AVX-512 kernel while its buffer stays in cache,
+//! because the processor can run eight variables' sums side by side instead of
+//! waiting on stores to `dv`. It is slower with the other kernels, on large
+//! formulas and where most blocks are free, so `Sums::best` picks it only where
+//! it was measured faster.
 //!
 //! `tests/bit_identical.rs` checks all of this against a copy of the original
 //! loop, on every kernel the machine can run.
@@ -125,15 +128,22 @@ pub enum Sums {
 /// walking the clauses is the faster way again.
 pub const BY_VARIABLE_MAX_LITERALS: usize = 1 << 15;
 
+/// From this share of clauses in free blocks of eight on (`FreeBlocks`),
+/// `Sums::ByClause` is used at every size. Measured on one machine (steps of
+/// planted 3-SAT, AVX-512): `ByClause` 5% behind at a share of 0.6 (500
+/// variables), level at 0.7 (750), 10% ahead at 0.77 (1,000); `ByVariable` a
+/// quarter ahead in the derivative below 0.15.
+const FREE_SHARE_MIN: f64 = 0.65;
+
 impl Sums {
     /// The order the solver uses for this formula with this kernel, unless
     /// the environment variable `SPINSAT_SUMS` says `clause` or `variable`.
     ///
     /// `ByVariable` pays only where one instruction reads eight scattered
-    /// numbers, so only the AVX-512 kernel picks it, and only up to
-    /// `BY_VARIABLE_MAX_LITERALS` literals. Measured on a Xeon at 2.3 GHz
-    /// (3,187 clauses): AVX-512 4.3 against 5.8 ns per clause, AVX2 7.4
-    /// against 6.2, scalar 16.6 against 16.0.
+    /// numbers, so only the AVX-512 kernel picks it; only up to
+    /// `BY_VARIABLE_MAX_LITERALS` literals; and only where consecutive clauses
+    /// often share a variable, so that `ByClause` finds few free blocks. In
+    /// random 3-SAT that means fewer than about 700 variables.
     pub fn best(kernel: Kernel, formula: &Formula) -> Sums {
         static ASKED: OnceLock<Option<Sums>> = OnceLock::new();
         let asked = *ASKED.get_or_init(|| {
@@ -144,7 +154,10 @@ impl Sums {
             }
         });
         asked.unwrap_or(
-            if kernel == Kernel::Avx512 && formula.total_literals() <= BY_VARIABLE_MAX_LITERALS {
+            if kernel == Kernel::Avx512
+                && formula.total_literals() <= BY_VARIABLE_MAX_LITERALS
+                && !formula.free_blocks().mostly_free
+            {
                 Sums::ByVariable
             } else {
                 Sums::ByClause
@@ -257,6 +270,66 @@ impl ByVariable {
     }
 }
 
+/// Blocks of consecutive 3-literal clauses whose variables are all different.
+///
+/// `Sums::ByClause` must add each variable's terms in clause order. Within a
+/// block that names no variable twice there is no order to keep: every term
+/// goes to a different entry of `dv`, so the wide kernels read all the
+/// entries, add, and write them back, instead of adding one clause after
+/// another. The blocks are the ones the kernels cut: clauses `j..j + 8` (or
+/// `j..j + 4`) of a `three` run, with `j` a multiple of the width.
+pub(crate) struct FreeBlocks {
+    /// Bit m is set when the block of eight that starts at clause m is free.
+    eight: Vec<u64>,
+    /// The same for blocks of four.
+    four: Vec<u64>,
+    /// At least `FREE_SHARE_MIN` of all clauses are in free blocks of eight.
+    mostly_free: bool,
+}
+
+impl FreeBlocks {
+    pub(crate) fn build(formula: &Formula) -> FreeBlocks {
+        let words = formula.num_clauses() / 64 + 1;
+        let mut t = FreeBlocks { eight: vec![0; words], four: vec![0; words], mostly_free: false };
+        let starts = formula.starts();
+        let lits = formula.packed();
+        // seen[v] = the last block that named variable v, counted from 1.
+        let mut seen = vec![0u32; formula.num_vars];
+        let mut stamp = 0u32;
+        for (width, bits) in [(8, &mut t.eight), (4, &mut t.four)] {
+            for run in formula.runs().iter().filter(|r| r.three) {
+                let mut j = 0;
+                while j + width <= run.len {
+                    let m = run.start + j;
+                    stamp = stamp.wrapping_add(1);
+                    if stamp == 0 {
+                        seen.fill(0);
+                        stamp = 1;
+                    }
+                    let mut free = true;
+                    for &lit in &lits[starts[m]..starts[m + width]] {
+                        let v = (lit >> 1) as usize;
+                        free &= seen[v] != stamp;
+                        seen[v] = stamp;
+                    }
+                    if free {
+                        bits[m / 64] |= 1 << (m % 64);
+                    }
+                    j += width;
+                }
+            }
+        }
+        let free: usize = t.eight.iter().map(|w| w.count_ones() as usize).sum();
+        t.mostly_free = (8 * free) as f64 >= FREE_SHARE_MIN * formula.num_clauses() as f64;
+        t
+    }
+
+    /// Bytes held, for the memory estimate.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        (self.eight.len() + self.four.len()) * 8
+    }
+}
+
 /// `dv[n]` = the terms of variable n added in clause order, starting from 0.0.
 ///
 /// Safety: `pairs` has two entries for every slot in `t.slots` (including the
@@ -342,6 +415,11 @@ pub fn compute_derivatives_in(
             derivs.pairs.resize(len, -0.0);
         }
     }
+    // Only the wide kernels cut blocks, and only when summing by clause.
+    let free = (by_variable.is_none() && kernel != Kernel::Scalar).then(|| formula.free_blocks());
+    if let Some(t) = free {
+        assert!(t.eight.len() > m / 64 && t.four.len() > m / 64, "block table does not match the formula");
+    }
     let mut io = Io {
         starts: formula.starts(),
         lits: formula.packed(),
@@ -354,6 +432,8 @@ pub fn compute_derivatives_in(
         dx_l: &mut derivs.dx_l,
         c_m: &mut derivs.c_m,
         pairs: &mut derivs.pairs,
+        free8: free.map_or(&[], |t| &t.eight),
+        free4: free.map_or(&[], |t| &t.four),
     };
     let p = Consts {
         beta: params.beta,
@@ -368,8 +448,8 @@ pub fn compute_derivatives_in(
     // Safety: the asserts above bound every clause index; `Formula` guarantees
     // each packed variable is below `num_vars` and that runs cover clauses
     // 0..m with `three` only on 3-literal clauses of distinct variables;
-    // `pairs` was sized for `by_variable` just above; and the SIMD kernels run
-    // only where their CPU features were detected.
+    // `pairs` was sized for `by_variable`, and `free` checked, just above; and
+    // the SIMD kernels run only where their CPU features were detected.
     unsafe {
         match (kernel, by_variable) {
             (Kernel::Scalar, None) => {
@@ -518,6 +598,9 @@ struct Io<'a> {
     c_m: &'a mut [f64],
     /// Two entries per literal slot, for `Sums::ByVariable` (empty otherwise).
     pairs: &'a mut [f64],
+    /// `FreeBlocks` bit sets, for `Sums::ByClause` (empty otherwise).
+    free8: &'a [u64],
+    free4: &'a [u64],
 }
 
 /// Sign bit of an f64: set when the packed literal is negated.
@@ -802,6 +885,7 @@ mod x86 {
         s0: usize,
         j: usize,
         len: usize,
+        free: bool,
         p: &Consts,
         io: &mut Io,
     ) {
@@ -906,6 +990,22 @@ mod x86 {
                 _mm512_storeu_pd(out.add(i * step), _mm512_permutex2var_pd(g, lo, h));
                 _mm512_storeu_pd(out.add(i * step + 8), _mm512_permutex2var_pd(g, hi, h));
             }
+        } else if free {
+            // 24 different variables: (dv + g) + h for all of them at once.
+            // A skipped clause adds -0.0 twice, which leaves any dv as it is.
+            let skip = skip as __mmask8;
+            let dp = io.dv.as_mut_ptr();
+            let add = |i: __m256i, g: __m512d, h: __m512d| {
+                let g = _mm512_mask_blend_pd(skip, g, nothing);
+                let h = _mm512_mask_blend_pd(skip, h, nothing);
+                _mm512_add_pd(_mm512_add_pd(_mm512_i32gather_pd::<8>(i, dp as *const f64), g), h)
+            };
+            let da = add(ia, g0, h0);
+            let db = add(ib, g1, h1);
+            let dc = add(ic, g2, h2);
+            _mm512_i32scatter_pd::<8>(dp, ia, da);
+            _mm512_i32scatter_pd::<8>(dp, ib, db);
+            _mm512_i32scatter_pd::<8>(dp, ic, dc);
         } else {
             let mut terms = [[0.0f64; 8]; 6];
             let mut idx = [[0u32; 8]; 3];
@@ -932,6 +1032,7 @@ mod x86 {
         s0: usize,
         j: usize,
         len: usize,
+        free: bool,
         p: &Consts,
         io: &mut Io,
     ) {
@@ -1034,6 +1135,20 @@ mod x86 {
                 _mm256_storeu_pd(out.add(i * step), _mm256_permute2f128_pd::<0x20>(even, odd));
                 _mm256_storeu_pd(out.add(i * step + 4), _mm256_permute2f128_pd::<0x31>(even, odd));
             }
+        } else if free {
+            // Twelve different variables: see `block8`. AVX2 has no scatter,
+            // so the sums are written back one by one.
+            let dp = io.dv.as_mut_ptr();
+            for (i, g, h) in [(ia, g0, h0), (ib, g1, h1), (ic, g2, h2)] {
+                let g = _mm256_blendv_pd(g, nothing, skip_lanes);
+                let h = _mm256_blendv_pd(h, nothing, skip_lanes);
+                let d = _mm256_add_pd(_mm256_add_pd(_mm256_i32gather_pd::<8>(dp as *const f64, i), g), h);
+                let (lo, hi) = (_mm256_castpd256_pd128(d), _mm256_extractf128_pd::<1>(d));
+                _mm_storel_pd(dp.add(_mm_extract_epi32::<0>(i) as u32 as usize), lo);
+                _mm_storeh_pd(dp.add(_mm_extract_epi32::<1>(i) as u32 as usize), lo);
+                _mm_storel_pd(dp.add(_mm_extract_epi32::<2>(i) as u32 as usize), hi);
+                _mm_storeh_pd(dp.add(_mm_extract_epi32::<3>(i) as u32 as usize), hi);
+            }
         } else {
             let mut terms = [[0.0f64; 4]; 6];
             let mut idx = [[0u32; 4]; 3];
@@ -1060,7 +1175,9 @@ mod x86 {
                 let s0 = *io.starts.get_unchecked(run.start);
                 let mut j = 0;
                 while j + 8 <= run.len {
-                    block8::<BY_VARIABLE>(run.start, s0, j, run.len, p, io);
+                    let m = run.start + j;
+                    let free = !BY_VARIABLE && *io.free8.get_unchecked(m / 64) >> (m % 64) & 1 != 0;
+                    block8::<BY_VARIABLE>(run.start, s0, j, run.len, free, p, io);
                     j += 8;
                 }
                 while j < run.len {
@@ -1085,7 +1202,9 @@ mod x86 {
                 let s0 = *io.starts.get_unchecked(run.start);
                 let mut j = 0;
                 while j + 4 <= run.len {
-                    block4::<BY_VARIABLE>(run.start, s0, j, run.len, p, io);
+                    let m = run.start + j;
+                    let free = !BY_VARIABLE && *io.free4.get_unchecked(m / 64) >> (m % 64) & 1 != 0;
+                    block4::<BY_VARIABLE>(run.start, s0, j, run.len, free, p, io);
                     j += 4;
                 }
                 while j < run.len {
@@ -1110,5 +1229,86 @@ mod x86 {
     pub(super) unsafe fn avx2_by_variable(formula: &Formula, t: &ByVariable, p: &Consts, io: &mut Io) {
         avx2::<true>(formula, p, io);
         sum_by_variable(t, io.pairs, io.dv);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 3-SAT on `n` variables from a small generator; `window` limits how far
+    /// apart the variables of neighbouring clauses are.
+    fn formula(n: usize, m: usize, window: usize) -> Formula {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut below = |k: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % k as u64) as usize
+        };
+        let mut clauses = Vec::new();
+        while clauses.len() < m {
+            let base = clauses.len() * (n - window) / m;
+            let c: Vec<usize> = (0..3).map(|_| base + below(window)).collect();
+            if c[0] != c[1] && c[0] != c[2] && c[1] != c[2] {
+                clauses.push(c.iter().map(|&v| if below(2) == 1 { v as i32 + 1 } else { -(v as i32 + 1) }).collect());
+            }
+            // Now and then a clause that ends a run, so blocks start anywhere.
+            if clauses.len() % 53 == 7 {
+                clauses.push(vec![1, 2]);
+            }
+        }
+        Formula::new(n, clauses)
+    }
+
+    #[test]
+    fn free_blocks_are_the_blocks_without_a_repeated_variable() {
+        for (n, m, window) in [(60, 300, 60), (400, 1700, 400), (400, 1700, 50), (3000, 5, 3000)] {
+            let f = formula(n, m, window);
+            let t = f.free_blocks();
+            let bit = |bits: &[u64], m: usize| bits[m / 64] >> (m % 64) & 1 == 1;
+            for (width, bits) in [(8, &t.eight), (4, &t.four)] {
+                let mut want = vec![false; f.num_clauses()];
+                for run in f.runs().iter().filter(|r| r.three) {
+                    for j in (0..run.len).step_by(width).filter(|j| j + width <= run.len) {
+                        let block = run.start + j..run.start + j + width;
+                        let vars: std::collections::HashSet<usize> =
+                            block.flat_map(|m| f.clause(m).iter().map(|l| l.0)).collect();
+                        want[run.start + j] = vars.len() == 3 * width;
+                    }
+                }
+                let got: Vec<bool> = (0..f.num_clauses()).map(|m| bit(bits, m)).collect();
+                assert_eq!(got, want, "blocks of {width}, n={n} m={m} window={window}");
+            }
+        }
+    }
+
+    #[test]
+    fn added_clauses_get_their_own_blocks() {
+        let mut f = formula(400, 60, 400);
+        f.free_blocks();
+        for i in 0..200 {
+            f.add_clause(&[i % 390 + 1, i % 390 + 2, -(i % 390 + 3)]);
+            let raw = (0..f.num_clauses())
+                .map(|m| f.clause(m).iter().map(|&(v, q)| if q > 0.0 { v as i32 + 1 } else { -(v as i32 + 1) }).collect())
+                .collect();
+            let fresh = Formula::new(400, raw);
+            assert_eq!(f.free_blocks().eight, fresh.free_blocks().eight, "{i} clauses added");
+            assert_eq!(f.free_blocks().four, fresh.free_blocks().four, "{i} clauses added");
+        }
+    }
+
+    #[test]
+    fn sums_go_by_variable_only_where_few_blocks_are_free() {
+        let spread = formula(1000, 4000, 1000);
+        let local = formula(1000, 4000, 40);
+        let large_local = formula(12_000, 48_000, 40);
+        if std::env::var("SPINSAT_SUMS").is_err() {
+            assert_eq!(Sums::best(Kernel::Avx512, &spread), Sums::ByClause);
+            assert_eq!(Sums::best(Kernel::Avx512, &local), Sums::ByVariable);
+            assert_eq!(Sums::best(Kernel::Avx512, &large_local), Sums::ByClause);
+            assert_eq!(Sums::best(Kernel::Avx2, &local), Sums::ByClause);
+            assert_eq!(Sums::best(Kernel::Scalar, &local), Sums::ByClause);
+        }
     }
 }

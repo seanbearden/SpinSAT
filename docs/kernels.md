@@ -46,20 +46,32 @@ width, or a repeated variable) goes through the general one-clause code.
 ### Two ways to form the sums
 
 * **By clause** (`SPINSAT_SUMS=clause`): walk the clauses and add each term to
-  its variable, as the plain loop does. The clause arithmetic is vectorized,
-  the additions into `dv` are done one clause after another.
+  its variable, as the plain loop does. The wide kernels take the clauses in
+  blocks of eight (AVX-512) or four (AVX2). In a block that names no variable
+  twice there is no order to keep, because every term goes to a different
+  entry of `dv`: the block reads its 24 (or 12) sums, adds the gradient terms,
+  then the rigidity terms, and writes them back, all lanes at once. Only a
+  block with a repeated variable adds its clauses one after another. Which
+  blocks are free is worked out once per formula (`FreeBlocks`) and costs two
+  bits per clause.
 * **By variable** (`SPINSAT_SUMS=variable`): write every literal's gradient
   term and rigidity term (or -0.0) to a buffer, then walk the variables and add
   up each one's terms in clause order. Different variables do not interact, so
   eight of them are summed side by side.
 
-Both give the same bits. By variable is faster only with the AVX-512 kernel
-and only while its buffer (16 bytes per literal) stays in the second-level
-cache, so it is used with `avx512` on formulas of up to 32,768 literals
-(`BY_VARIABLE_MAX_LITERALS`). The limit was set from one machine with 2 MB of
-second-level cache per core, where the gain disappeared between 100,000 and
-150,000 literals, and scaled down for the 1.25 MB of the competition's Xeon
-8368. It has not been measured on that machine.
+Both give the same bits. The solver sums by clause, except where all three of
+these hold: the kernel is `avx512`, the formula has at most 32,768 literals
+(`BY_VARIABLE_MAX_LITERALS`; beyond that the buffer leaves the second-level
+cache), and fewer than 65% of the clauses are in free blocks of eight
+(`FREE_SHARE_MIN`). The last happens in small formulas and in formulas whose
+neighboring clauses share variables. Both limits were set on one machine, with
+2 MB of second-level cache per core; neither has been measured on the
+competition's Xeon 8368, which has 1.25 MB.
+
+In random 3-SAT eight clauses rarely meet: they name 24 variables out of N, so
+the chance that no two agree is about exp(-252/N) (252 pairs of literals in
+different clauses). That is 0.36 at 250 variables, 0.60 at 500, 0.78 at 1,000
+and 0.97 at 8,000.
 
 ## What is checked
 
@@ -67,7 +79,9 @@ second-level cache per core, where the gain disappeared between 100,000 and
 for bit, on every kernel the test machine can run and both ways of summing:
 
 * derivatives on random states, including clauses of width 0 to 70, repeated
-  variables, unused variables and 3-literal stretches of every length up to 20;
+  variables, unused variables, 3-literal stretches of every length up to 20,
+  and blocks of eight clauses with one shared variable at every pair of
+  places;
 * whole trajectories of thousands of Euler steps under five parameter sets;
 * the solver's own `euler_step`;
 * state fingerprints recorded from the unchanged v0.5.15 library.
@@ -137,6 +151,55 @@ On large formulas the gain is smaller, because memory traffic dominates: at
 1.5 million variables (6.3 million clauses) the derivative takes 35 ns per
 clause with AVX-512 and 51 ns with the scalar kernel. v0.5.15 was not timed at
 that size.
+
+### Summing free blocks at once (after v0.5.20)
+
+Until v0.5.20 "by clause" always added one clause after another, and with
+AVX-512 every formula above 32,768 literals (about 2,500 variables at ratio
+4.3) was summed that way. Adding a free block's terms at once moves no bit and
+makes AVX-512 steps 1.3 to 1.5 times faster at 3,000 to 50,000 variables.
+
+Same machine as above. It was noisy that day (old and new whole runs, one
+after the other, compared anywhere from 0.5x to 2.3x), so old and new were linked into one program
+that takes turns: about a million clause-steps of the solver's Euler step with
+one, then the same steps with the other, 100 turns each, comparing the CPU
+time turn by turn. The gain is the median over the turns, averaged over two
+rounds; the table gives the median file, lowest and highest in brackets. Times
+are microseconds per step. Two rounds of one file differ by 1.6% (median; 25%
+at worst). At the end of all 144 runs both sides held the same state, bit for
+bit. Program, formulas and rows: `tools/free-blocks/`.
+
+| Variables | Formulas | avx512, old to new | Gain | avx2, old to new | Gain |
+|-----------|----------|--------------------|------|------------------|------|
+| 500 | competition files, 4 | 11.2 to 11.6 | 0.98x (0.97 to 1.04) | 15.8 to 14.8 | 1.08x (1.06 to 1.09) |
+| 750 | competition files, 4 | 18.4 to 17.9 | 1.05x (1.04 to 1.07) | 24.8 to 22.8 | 1.08x (1.06 to 1.09) |
+| 1,000 | competition files, 4 | 24.0 to 21.7 | 1.11x (1.04 to 1.12) | 33.6 to 30.7 | 1.09x (1.06 to 1.09) |
+| 1,500 | competition files, 4 | 38.1 to 32.8 | 1.14x (1.09 to 1.18) | 51.7 to 49.1 | 1.03x (0.96 to 1.09) |
+| 2,000 | competition files, 4 | 55.3 to 45.2 | 1.19x (1.17 to 1.22) | 71.6 to 66.6 | 1.07x (1.05 to 1.11) |
+| 300 | uniform, 1 | 6.1 to 6.2 | 1.00x | 10.4 to 9.8 | 1.05x |
+| 3,000 | uniform, 2 | 115 to 89.5 | 1.33x (1.32 to 1.35) | 119 to 100 | 1.14x (1.09 to 1.19) |
+| 5,000 | uniform, 2 | 192 to 123 | 1.48x (1.43 to 1.53) | 217 to 210 | 1.07x (1.05 to 1.09) |
+| 8,000 | uniform, 2 | 286 to 197 | 1.46x (1.43 to 1.49) | 406 to 395 | 1.06x (1.05 to 1.08) |
+| 20,000 | uniform, 2 | 879 to 636 | 1.35x (1.31 to 1.39) | 1,061 to 990 | 1.08x (1.08 to 1.09) |
+| 50,000 | uniform, 2 | 2,484 to 1,714 | 1.46x (1.43 to 1.49) | 2,757 to 2,687 | 1.06x (1.03 to 1.09) |
+| 300,000 | uniform, 1 | 51,114 to 41,605 | 1.24x | 72,931 to 47,025 | 1.56x |
+
+* At 300 to 500 variables with AVX-512, and on two formulas built so that
+  neighboring clauses share variables, the solver still sums by variable:
+  0.98x to 1.01x, no change beyond the noise.
+* The `scalar` kernel did not change, and measures 0.99x to 1.00x on four files.
+* The cutoff `FREE_SHARE_MIN` was 0.5 in a first round, which made AVX-512
+  steps 5% slower at 500 variables. It was raised to 0.65 (about 700
+  variables) and checked on 27 formulas not used to pick it: medians 0.98x to
+  1.01x from 500 to 750 variables, 1.07x to 1.09x from 800 to 1,000.
+* Whole runs of the solver, old and new build in turn, 30 files, two kernels,
+  three times: the same steps, integration time, peak `x_l` and final step
+  size in all 180 pairs (with the cutoff at 0.5; the two ways of summing
+  return the same bits, so the cutoff cannot change them).
+
+The comparisons with the fast kernel below were made before this change. Its
+lead over the default AVX-512 kernel at 1,000 to 2,000 variables is now
+smaller by the gains in this table.
 
 ## What is not done
 

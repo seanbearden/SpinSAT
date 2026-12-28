@@ -224,6 +224,41 @@ fn awkward(n: usize, seed: u64) -> Vec<Vec<i32>> {
     clauses
 }
 
+/// Blocks of eight 3-literal clauses on 24 different variables, except that in
+/// block after block one variable is shared by two of the clauses: every pair
+/// of clauses and every pair of literal positions once, then as many blocks
+/// with nothing shared. The wide kernels sum a block at once only where no
+/// variable repeats, so each of these is one chance to lose or misplace a term.
+fn one_repeat_per_block(n: usize, seed: u64) -> Vec<Vec<i32>> {
+    let mut rng = Rng(seed);
+    let mut clauses = Vec::new();
+    let mut repeats = Vec::new();
+    for first in 0..8 {
+        for second in first + 1..8 {
+            for at in 0..9 {
+                repeats.push(Some((3 * first + at / 3, 3 * second + at % 3)));
+            }
+        }
+    }
+    repeats.extend(vec![None; repeats.len()]);
+    for repeat in repeats {
+        let mut vars: Vec<i32> = Vec::with_capacity(24);
+        while vars.len() < 24 {
+            let v = rng.below(n) as i32 + 1;
+            if !vars.contains(&v) {
+                vars.push(v);
+            }
+        }
+        if let Some((from, to)) = repeat {
+            vars[to] = vars[from];
+        }
+        for c in vars.chunks(3) {
+            clauses.push(c.iter().map(|&v| if rng.below(2) == 1 { v } else { -v }).collect());
+        }
+    }
+    clauses
+}
+
 fn bits(xs: &[f64]) -> Vec<u64> {
     xs.iter().map(|x| x.to_bits()).collect()
 }
@@ -308,6 +343,10 @@ fn every_kernel_matches_the_original_loop_on_random_states() {
         (6, planted3(6, 26, 5)),
         // Variables 30..50 occur in no clause.
         (50, planted3(30, 129, 6)),
+        // Large enough that most blocks of clauses share no variable.
+        (400, planted3(400, 1720, 7)),
+        (300, awkward(300, 8)),
+        (90, one_repeat_per_block(90, 9)),
     ];
     let mut rng = Rng(99);
     for (n, clauses) in formulas {
@@ -364,9 +403,13 @@ fn every_kernel_matches_the_original_loop_on_random_states() {
 
 #[test]
 fn every_kernel_follows_the_original_trajectory_step_for_step() {
-    let formulas: Vec<(usize, Vec<Vec<i32>>)> =
-        vec![(60, planted3(60, 258, 11)), (25, awkward(25, 12))];
-    for (n, clauses) in formulas {
+    // The last one is large enough that most blocks of clauses share no variable.
+    let formulas: Vec<(usize, Vec<Vec<i32>>, usize)> = vec![
+        (60, planted3(60, 258, 11), 1500),
+        (25, awkward(25, 12), 1500),
+        (500, planted3(500, 2150, 13), 150),
+    ];
+    for (n, clauses, steps) in formulas {
         let formula = Formula::new(n, clauses.clone());
         let m = clauses.len();
         for (name, params) in param_sets() {
@@ -376,7 +419,7 @@ fn every_kernel_follows_the_original_trajectory_step_for_step() {
                 let mut got = want.clone();
                 let mut d_want = Derivatives::new(n, m);
                 let mut d_got = Derivatives::new(n, m);
-                for step in 0..1500 {
+                for step in 0..steps {
                     let dt_want = original_euler_step(&formula, &mut want, &params, &mut d_want);
 
                     compute_derivatives_in(kernel, sums, &formula, &got, &params, &mut d_got);
