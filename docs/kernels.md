@@ -11,7 +11,7 @@ versions of that computation and picks one when the solver starts:
 | `avx512` | x86-64 with AVX-512F | 8 |
 
 The solver prints the one it uses, how it forms the sums and how it reads the
-voltages: `c Kernel: avx512 (sums by variable, plain loads)`.
+voltages: `c Kernel: avx512 (sums by clause, plain loads)`.
 
 ## Every kernel returns the same bits
 
@@ -25,8 +25,9 @@ Why that still leaves room to be faster:
 1. **Clauses are independent.** `C_m`, `dx_s`, `dx_l` and a clause's terms
    depend only on that clause's three voltages and two memories. Doing eight
    clauses in one instruction performs the same eight operations.
-2. **No fused multiply-add, no reassociation.** `a * b + c` stays a rounded
-   multiply followed by a rounded add.
+2. **No reassociation, and no fused multiply-add unless it cannot matter.**
+   `a * b + c` stays a rounded multiply followed by a rounded add. The one
+   exception multiplies by a half, which is exact (see "Lean blocks").
 3. **Polarity is a sign flip.** `q * x` with `q = ±1` is exact, and equals
    flipping the sign bit of `x` when `q = -1`. The kernels store each literal
    as `variable << 1 | negated` and flip bits instead of multiplying.
@@ -60,14 +61,46 @@ width, or a repeated variable) goes through the general one-clause code.
   up each one's terms in clause order. Different variables do not interact, so
   eight of them are summed side by side.
 
-Both give the same bits. The solver sums by clause, except where all three of
-these hold: the kernel is `avx512`, the formula has at most 32,768 literals
-(`BY_VARIABLE_MAX_LITERALS`; beyond that the buffer leaves the second-level
-cache), and fewer than 65% of the clauses are in free blocks of eight
-(`FREE_SHARE_MIN`). The last happens in small formulas and in formulas whose
-neighboring clauses share variables. Both limits were set on one machine, with
-2 MB of second-level cache per core; neither has been measured on the
-competition's Xeon 8368, which has 1.25 MB.
+Both give the same bits. The solver sums by clause, except where all four of
+these hold: the kernel is `avx512`; the lean blocks with plain loads cannot be
+used (the machine reads with gathers, or `--activity-threshold` is set); the
+formula has at most 32,768 literals (`BY_VARIABLE_MAX_LITERALS`; beyond that
+the buffer leaves the second-level cache); and fewer than 65% of the clauses
+are in free blocks of eight (`FREE_SHARE_MIN`). The last happens in small
+formulas and in formulas whose neighboring clauses share variables. Both
+limits were set on one machine, with 2 MB of second-level cache per core;
+neither has been measured on the competition's Xeon 8368, which has 1.25 MB.
+
+### Lean blocks
+
+A step is limited by the number of instructions, not by memory: on the Ice
+Lake Xeon below, a block of eight clauses took about 118 clock cycles even
+with everything in the first-level cache. `lean8` (AVX-512) and `lean4` (AVX2)
+compute the same block in about 85 to 90 and 121 cycles (119 and about 170
+before). Each shortcut returns the same bits:
+
+* **`0.5 * (1 - q v)` is one fused operation**, `0.5 - (0.5 q) v`. Halving is
+  exact in binary, so both forms round the same exact number once. AVX-512
+  only: a CPU can have AVX2 without fused operations.
+* **The minimum is always a literal's own.** The plain loop starts its search
+  at 1. With voltages within [-1, 1] no literal's L is above 1, so the two
+  smallest values come from plain minimum and maximum instructions.
+* **The rigidity term needs no second look at the voltage.** For the literal
+  that attains the minimum, `0.5 * (q - v)` is `q L`, and `L` is already there.
+  Only the sign of a zero can differ, and no sum can show it: the sums start
+  at `+0.0`, and adding any zero to `+0.0` gives `+0.0`.
+* **Polarity is applied once per term, at the end**, and signs and addresses of
+  a block's literals are worked out once per formula (`Block8`, 104 bytes for
+  eight clauses).
+
+The integrators clamp the voltages to [-1, 1] after every step and inner
+stage. The kernel checks that each time (`max_abs`), and that clause skipping
+is off; if either fails, the plain blocks run.
+
+The solver also starts its arrays on cache lines (`src/aligned.rs`). `malloc`
+gives 16-byte alignment, with which every 64-byte load or store touches two
+lines; this makes the state update nearly twice as fast at 2,000 variables
+(7.1 to 4.0 microseconds).
 
 ### Two ways to read the voltages
 
@@ -120,6 +153,11 @@ both ways of reading:
 * whole trajectories of thousands of Euler steps under five parameter sets;
 * the solver's own `euler_step`;
 * state fingerprints recorded from the unchanged v0.5.15 library.
+
+The random states include voltages outside [-1, 1], where the lean blocks must
+not run. Of 22 errors planted in the lean blocks and the code around them (a
+lost sign, a tie given to the wrong literal, a block wrongly taken as free, a
+missing guard), the tests catch all 22; one was missed until a test was fixed.
 
 A deliberate change of rounding in any kernel (a fused multiply-add, a
 regrouped product, `g + h` added before the running sum) fails these tests.
@@ -294,11 +332,58 @@ The fast kernel (`--fast-kernel`), same machine, method and rows:
 
 Program and rows: `tools/gather-cost/`.
 
-The comparisons with the fast kernel below were made before free blocks and
-plain loads. Its lead over the default kernel is smaller now. On the Ice Lake
-machine the two tables above put it at roughly 1.2 to 1.5 times with AVX-512
-and 1.2 to 1.9 times with AVX2 up to 8,000 variables; the two kernels did not
-take turns there, so those are rough.
+### Lean blocks and aligned arrays
+
+Same machine as in the last section (Ice Lake Xeon, family 6, model 106, 2.60
+GHz) and same method: old is main at `6ea1346` (free blocks, plain loads), new
+is this change, 31 turns each, two rounds. The 14 formulas are ten competition
+files, two of each size to 2,000 variables, and one uniform formula of each
+larger size. Times are microseconds per Euler step; the gain is the
+median over files and rounds, lowest and highest in brackets. All runs ended
+in the same state, bit for bit.
+
+| Variables | avx512, old to new | Gain | avx2, old to new | Gain |
+|---|---|---|---|---|
+| 500 | 17.3 to 13.6 | 1.27x (1.26 to 1.31) | 17.4 to 13.4 | 1.30x (1.29 to 1.32) |
+| 750 | 24.5 to 19.4 | 1.23x (1.22 to 1.33) | 26.3 to 19.7 | 1.33x (1.31 to 1.37) |
+| 1,000 | 31.9 to 26.4 | 1.20x (1.16 to 1.24) | 36.2 to 27.1 | 1.33x (1.30 to 1.35) |
+| 1,500 | 48.5 to 38.2 | 1.27x (1.22 to 1.31) | 53.6 to 40.8 | 1.33x (1.31 to 1.39) |
+| 2,000 | 61.5 to 51.3 | 1.19x (1.14 to 1.25) | 71.9 to 54.3 | 1.33x (1.31 to 1.34) |
+| 3,000 | 97.6 to 78.8 | 1.24x (1.24 to 1.25) | 112 to 84.3 | 1.33x (1.33 to 1.33) |
+| 8,000 | 298 to 280 | 1.06x (1.05 to 1.07) | 339 to 276 | 1.24x (1.22 to 1.26) |
+| 20,000 | 937 to 944 | 1.03x (1.02 to 1.04) | 1,026 to 921 | 1.15x (1.13 to 1.16) |
+| 50,000 | 2,855 to 2,756 | 1.03x (0.99 to 1.07) | 3,533 to 2,877 | 1.23x (1.19 to 1.26) |
+
+The two rounds of one file differ by 1.7% (median; 7.8% at worst).
+
+* **Whole runs** (`-s 1 --max-steps 20000 --no-restart`, five files from 500
+  to 2,000 variables, AVX-512, CPU time, best of five runs of each binary):
+  1.23 to 1.30x with Euler, 1.05 to 1.09x with Strang and 1.08 to 1.12x with
+  RK4, BS3 and trapezoid. Same steps, output and diagnostics in every pair. In
+  a count of 5,000 or more evaluations each on one file, Strang, RK4 and BS3
+  used the lean blocks every time; their smaller gain must come from the parts
+  of their step that did not change.
+* **Sums by variable** no longer pays with plain loads: by clause is 1.03 to
+  1.27 times faster on 20 formulas from 100 to 2,000 variables, clustered ones
+  included, and 2 to 3% slower at 60. (Two timings that said otherwise, 0.72
+  and 0.78, fell in noisy moments; three repeats of one and two of the other
+  gave 1.08 to 1.26.) With gathers it still pays.
+* **With gathers** (`SPINSAT_READS=gather`) the lean blocks gain 1.03 to 1.15x
+  on this machine. The 2.30 GHz machine, where gathers are fast, was not
+  available, nor was an AMD machine.
+* **The fast kernel** gains only from the alignment: 1.1x at 8,000 variables
+  and nothing clear below (0.92 to 1.07x).
+* **Tried and dropped:** each variable's voltage and running sum side by side,
+  so that one load fetches both. No faster than lean blocks with plain loads,
+  and 0.78 to 0.91x of the old speed at 50,000 variables.
+
+Program and rows: `tools/lean-blocks/`.
+
+The comparisons with the fast kernel below were made before free blocks, plain
+loads and lean blocks. Its lead over the default kernel is much smaller now.
+On the Ice Lake machine it is about level at 500 variables, up to 1.2 times
+ahead at 1,000 to 2,000 and about 1.4 times at 8,000, with either instruction
+set. The two kernels did not take turns there, so those are rough.
 
 ## What is not done
 

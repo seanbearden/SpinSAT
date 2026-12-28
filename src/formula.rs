@@ -21,6 +21,9 @@ pub struct Formula {
     /// Which blocks of consecutive clauses share no variable, for the kernel's
     /// clause-by-clause sums. Built on first use and dropped when a clause is added.
     free_blocks: std::sync::OnceLock<crate::kernel::FreeBlocks>,
+    /// Blocks of eight clauses taken apart for the kernel. Built on first use and
+    /// dropped when a clause is added.
+    blocks8: std::sync::OnceLock<Vec<crate::kernel::Block8>>,
     /// Where each clause sits for the fast kernel (`crate::fast`), which is
     /// off by default. Built on first use and dropped when a clause is added.
     fast: std::sync::OnceLock<Option<crate::fast::FastLayout>>,
@@ -51,6 +54,7 @@ impl Formula {
             runs: Vec::new(),
             by_variable: std::sync::OnceLock::new(),
             free_blocks: std::sync::OnceLock::new(),
+            blocks8: std::sync::OnceLock::new(),
             fast: std::sync::OnceLock::new(),
         };
         formula.starts.push(0);
@@ -110,6 +114,7 @@ impl Formula {
     pub fn add_clause(&mut self, raw_clause: &[i32]) {
         self.by_variable.take();
         self.free_blocks.take();
+        self.blocks8.take();
         self.fast.take();
         let first = self.lits.len();
         for &lit in raw_clause {
@@ -165,6 +170,12 @@ impl Formula {
             .as_ref()
     }
 
+    /// Blocks of eight consecutive clauses taken apart, for the derivative
+    /// kernel.
+    pub(crate) fn blocks8(&self) -> &[crate::kernel::Block8] {
+        self.blocks8.get_or_init(|| crate::kernel::blocks8(self))
+    }
+
     /// Which blocks of four and of eight consecutive clauses share no
     /// variable, for the derivative kernel.
     pub(crate) fn free_blocks(&self) -> &crate::kernel::FreeBlocks {
@@ -186,6 +197,7 @@ impl Formula {
             + self.runs.len() * std::mem::size_of::<Run>()
             + self.by_variable.get().and_then(Option::as_ref).map_or(0, |t| t.heap_bytes())
             + self.free_blocks.get().map_or(0, |t| t.heap_bytes())
+            + self.blocks8.get().map_or(0, |t| std::mem::size_of_val(&t[..]))
             + self.fast.get().and_then(Option::as_ref).map_or(0, |t| t.heap_bytes())
     }
 

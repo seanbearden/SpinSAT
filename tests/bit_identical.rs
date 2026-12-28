@@ -370,6 +370,10 @@ fn every_kernel_matches_the_original_loop_on_random_states() {
                 // Equal minima in most clauses: ties must go to the first literal.
                 state.v = (0..n).map(|i| if i % 2 == 0 { 0.25 } else { -0.25 }).collect();
             }
+            if trial % 8 == 5 {
+                // Outside the box, where the kernel may not use its lean blocks.
+                state.v = (0..n).map(|_| rng.on_range(-1.5, 1.5)).collect();
+            }
             state.x_s = (0..m)
                 .map(|_| match trial % 5 {
                     0 => 1.0,
