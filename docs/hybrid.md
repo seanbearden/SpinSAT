@@ -73,6 +73,34 @@ scripts/verify_hybrid.py --checker dsr-trim *.cnf   # run the entry, check every
 
 `run.sh` is unchanged (SpinSAT alone, Experimental track).
 
+## Belief propagation first (optional, `--bp`)
+
+`run_hybrid.sh` passes `--bp bin/bp5`. On a routed formula whose clauses all
+have 3 literals, the hybrid first runs `bp5` (belief propagation with clause
+weights learned from the formula, rounded marginals, then WalkSAT; source in
+`tools/bp/`) for at most `--bp-cap` seconds (default 10). A model it returns is
+checked against every clause before `s SATISFIABLE` is printed. A failure, a
+wrong model or the cap hands the core to the Kissat + SpinSAT portfolio. It
+never answers UNSAT. Structured formulas never reach it (the router sends them
+straight to Kissat).
+
+Simulated from solo runs (Xeon 2.1 GHz cloud container, 100 s limit, PAR-2, BP
+10 s cap; plan fixed before computing, exploratory because BP was picked after
+another study on the same public formulas):
+
+| Set | Formulas | Solved: Kissat / portfolio / BP first | PAR-2 BP first minus portfolio [95% CI] |
+|---|---|---|---|
+| 2017/18 random track, planted | 285 | 275 / 285 / 285 | -2.61 [-3.33, -1.99] |
+| 2017/18 uniform | 171 | 1 / 0 / 10 | -11.68 [-18.69, -4.67] |
+| Fresh planted N 500-1000 (C) | 48 | 15 / 34 / 48 | -78.5 [-102.5, -56.0] |
+| Fresh planted (C2) | 48 | 18 / 27 / 48 | -97.9 [-123.7, -71.7] |
+| Unsatisfiable random 3-SAT (D) | 48 | 48 / 38 / 38 | +0.30 [0.24, 0.37] |
+| Unsatisfiable random 3-SAT (D2) | 48 | 45 / 37 / 37 | +0.35 [0.28, 0.43] |
+
+BP solved every planted formula here in under 0.6 s except one (b-750-11,
+which SpinSAT solves). It does not help on unsatisfiable formulas: there the
+cost is the portfolio's (Kissat's time doubles), plus about 0.3 s for BP.
+
 ## Measurements (2026-12-27)
 
 Cloud container, Xeon @ 2.1 GHz, 4 jobs on 4 cores; Kissat 100 s, SpinSAT its

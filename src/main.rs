@@ -202,6 +202,26 @@ fn main() {
                     }
                 };
             }
+            "--preset" => {
+                i += 1;
+                match args.get(i).map(|s| s.as_str()) {
+                    // The settings that won on planted 3-SAT in the 2026-12-27 lab runs
+                    // (AVX-512 port study and near-miss finisher study): zeta 0.003, the
+                    // paper's rigidity (Eq. 6), one continuous run, PAWS finisher.
+                    // Later options on the command line still override these.
+                    Some("planted") => {
+                        zeta = Some(0.003);
+                        auto_zeta = false;
+                        rigidity_linear = true;
+                        no_restart = true;
+                        finisher.get_or_insert_with(Default::default);
+                    }
+                    _ => {
+                        eprintln!("Invalid preset. Use: planted");
+                        process::exit(1);
+                    }
+                }
+            }
             "--stagnation-patience" => {
                 i += 1;
                 cli_stagnation_patience = Some(whole_number(&args, i));
@@ -348,6 +368,7 @@ fn main() {
                 eprintln!("      --alpha-interval <v> Time between alpha adjustments (default: 1e4)");
                 eprintln!("      --activity-threshold <v> Skip voltage derivs for satisfied clauses (0=off, try 0.01)");
                 eprintln!("      --ser              Enable SER convergence acceleration (grows dt near solution)");
+                eprintln!("      --preset planted   zeta 0.003, paper rigidity, no restarts, finisher (for planted 3-SAT)");
                 eprintln!("      --finisher         Hand near-solutions (at most 3 violated clauses) to a short PAWS local search");
                 eprintln!("      --finisher-k <n>   Violated-clause limit for a handoff (default: 3; implies --finisher)");
                 eprintln!("      --finisher-budget <v> Local-search iterations per variable per handoff (default: 100; implies --finisher)");
