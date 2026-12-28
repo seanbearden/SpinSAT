@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use crate::cdcl::{CdclResult, CdclSolver};
 use crate::dmm::{count_unsat, extract_assignment, is_solved, Derivatives, DmmState, Params};
+use crate::finisher::{count_unsat_upto, Finisher, FinisherConfig, NearMissTracker};
 use crate::formula::Formula;
 use crate::integrator::{
     bs3_step_with_pi, integration_step_with_engine, DerivEngine, FsalState, Method, PiController,
@@ -149,6 +150,9 @@ pub struct SolverConfig {
     /// When residual is monotonically decreasing, grows dt proportionally to
     /// convergence rate: dt_new = dt_old * ||F_old|| / ||F_new||.
     pub enable_ser: bool,
+    /// Near-miss finisher: a short PAWS local search from the dynamics' own
+    /// near-solutions (see `finisher.rs`). None = off (default).
+    pub finisher: Option<FinisherConfig>,
     #[cfg(feature = "trace")]
     pub trace_config: Option<crate::trace::TraceConfig>,
 }
@@ -185,6 +189,7 @@ impl Default for SolverConfig {
             cdcl_conflict_budget: 100_000,
             use_sparse_engine: false,
             enable_ser: false,
+            finisher: None,
             #[cfg(feature = "trace")]
             trace_config: None,
         }
@@ -250,8 +255,11 @@ fn run_attempt(
     tracer: &mut Option<Tracer>,
     trace_memory: bool,
     engine: &mut DerivEngine,
+    mut finisher: Option<&mut Finisher>,
 ) -> AttemptResult {
     let attempt_start = start.elapsed().as_secs_f64();
+    // Each attempt is a new trajectory: start a fresh near-miss episode.
+    let mut near_miss = finisher.as_ref().map(|f| NearMissTracker::new(f.config().max_unsat));
     let mut step: u64 = 0;
     let mut best_unsat = formula.num_clauses();
     let mut stagnation_counter: u32 = 0;
@@ -360,6 +368,34 @@ fn run_attempt(
                     steps: step,
                     integration_time: state.t - t_start,
                 };
+            }
+        }
+
+        // Near-miss finisher: hand a copy of the assignment to a short local search.
+        // The dynamics continue unchanged if it fails.
+        if let (Some(fin), Some(tracker)) = (finisher.as_deref_mut(), near_miss.as_mut()) {
+            let u = count_unsat_upto(&derivs.c_m, fin.config().max_unsat);
+            if tracker.observe(u) {
+                let from = extract_assignment(&state.v);
+                let budget = (fin.config().budget_per_var * formula.num_vars as f64).ceil() as u64;
+                let seed = config
+                    .initial_seed
+                    .wrapping_add(fin.runs.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                let deadline = *start + std::time::Duration::from_secs_f64(timeout_deadline.max(0.0));
+                if let Some(assignment) = fin.run(&from, budget, seed, Some(deadline)) {
+                    if formula.verify(&assignment) {
+                        return AttemptResult {
+                            best_unsat: 0,
+                            wall_time: start.elapsed().as_secs_f64() - attempt_start,
+                            solution: Some(assignment),
+                            signal_fired: None,
+                            peak_xl_max,
+                            final_dt: last_dt,
+                            steps: step,
+                            integration_time: state.t - t_start,
+                        };
+                    }
+                }
             }
         }
 
@@ -603,6 +639,14 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
         None
     };
     let mut cdcl_handoff_count: u32 = 0;
+    let mut finisher: Option<Finisher> =
+        config.finisher.as_ref().map(|c| Finisher::new(formula, c.clone()));
+    if let Some(ref c) = config.finisher {
+        eprintln!(
+            "c Finisher: PAWS from near-misses (at most {} violated clauses), {} iterations per variable",
+            c.max_unsat, c.budget_per_var
+        );
+    }
 
     // Initialize trace collector if configured
     #[cfg(feature = "trace")]
@@ -675,6 +719,17 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
             None
         };
 
+        // Learned clauses from CaDiCaL change the formula: rebuild the finisher's copy.
+        if let Some(ref f) = finisher {
+            if f.num_clauses() != formula.num_clauses() {
+                let (runs, solved) = (f.runs, f.solved);
+                let mut g = Finisher::new(formula, f.config().clone());
+                g.runs = runs;
+                g.solved = solved;
+                finisher = Some(g);
+            }
+        }
+
         let attempt = run_attempt(
             formula,
             &mut state,
@@ -690,6 +745,7 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
             &mut tracer,
             trace_memory,
             &mut engine,
+            finisher.as_mut(),
         );
 
         // Track global diagnostics across all restarts
@@ -717,6 +773,9 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
             eprintln!("c final_dt: {:.6e}", global_final_dt);
             eprintln!("c steps: {}", global_steps);
             eprintln!("c integration_time: {:.6e}", global_integration_time);
+            if let Some(ref f) = finisher {
+                eprintln!("c finisher: {} handoffs, {} solved", f.runs, f.solved);
+            }
             return SolveResult::Sat(assignment);
         }
 
@@ -1190,6 +1249,7 @@ mod tests {
             &mut tracer,
             false,
             &mut engine,
+            None,
         );
         // Stopped by the step limit or solved before it; either way the count is exact.
         assert!(attempt.steps >= 1 && attempt.steps <= 50);
@@ -1215,6 +1275,25 @@ mod tests {
         match solve(&mut f, &params, &config) {
             SolveResult::Sat(a) => assert!(f.verify(&a)),
             SolveResult::Unsat | SolveResult::Unknown => panic!("Should have found a solution"),
+        }
+    }
+
+    #[test]
+    fn test_solve_with_finisher() {
+        // The finisher is off by default and, when on, still returns only verified models.
+        assert!(SolverConfig::default().finisher.is_none());
+        for mut f in [easy_formula(), harder_formula()] {
+            let params = Params::default();
+            let config = SolverConfig {
+                timeout_secs: 10.0,
+                strategy: Strategy::Fixed(Method::Euler),
+                finisher: Some(FinisherConfig::default()),
+                ..Default::default()
+            };
+            match solve(&mut f, &params, &config) {
+                SolveResult::Sat(a) => assert!(f.verify(&a)),
+                SolveResult::Unsat | SolveResult::Unknown => panic!("Should have found a solution"),
+            }
         }
     }
 
