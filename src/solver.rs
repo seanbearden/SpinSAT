@@ -343,11 +343,7 @@ fn run_attempt(
         }
 
         // Track peak x_l value across all clauses
-        for &xl in &state.x_l {
-            if xl > peak_xl_max {
-                peak_xl_max = xl;
-            }
-        }
+        peak_xl_max = crate::kernel::max_with(crate::kernel::Kernel::best(), &state.x_l, peak_xl_max);
         step += 1;
 
         // Solution path trace recording (no-op when trace feature is off)

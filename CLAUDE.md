@@ -434,6 +434,10 @@ Key findings (validated by deep research):
 - **AoS beats SoA for k=3** — 48-byte clause fits one cache line; SoA doubles cache fetches
 - **The hot path is memory-bound (2% of peak FLOP)** — algorithmic improvements (fewer steps) matter more than micro-optimization
 
+### Derivative kernels (`src/kernel.rs`)
+
+`compute_derivatives` has three versions (scalar, AVX2, AVX-512), picked at run time, and all of them return the same bits as the plain loop of v0.5.15. **Keep it that way**: the paper's measurements and the recorded benchmarks count steps, so a change of rounding (a fused multiply-add, a regrouped product, a different order of the sums into `dv`) changes trajectories and solve rates. `tests/bit_identical.rs` fails on any such change. A faster variant that does change rounding must sit behind a switch, off by default, with solve rates shown to hold. Details, switches (`SPINSAT_KERNEL`, `SPINSAT_SUMS`) and measured speed: `docs/kernels.md`.
+
 ## Serena MCP & Memory Management
 
 **Use Serena MCP for project memory.** Serena memories persist across sessions and capture operational knowledge that would otherwise be lost on context compaction or session death.

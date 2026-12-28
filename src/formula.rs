@@ -1,42 +1,65 @@
 /// Represents a SAT formula optimized for DMM integration.
 ///
-/// Each clause stores its literals as (variable_index_0based, polarity) pairs.
-/// Uses Vec<Vec<...>> — benchmarking showed this AoS layout is faster than
-/// flattened SoA alternatives due to cache locality when iterating within a clause.
+/// Literals are stored in one contiguous array, clause after clause, as
+/// (variable_index_0based, polarity) pairs, with an offset per clause. A second
+/// array holds the same literals packed into 32 bits each for the derivative
+/// kernel (`crate::kernel`), which is where a solve spends its time.
 pub struct Formula {
     pub num_vars: usize,
-    /// Each clause is a list of (variable_index_0based, polarity +1/-1)
-    clauses: Vec<Vec<(usize, f64)>>,
+    /// Every literal as (variable_index_0based, polarity +1/-1), clause after clause.
+    lits: Vec<(usize, f64)>,
+    /// Clause m is `lits[starts[m]..starts[m + 1]]`. Always holds one more entry
+    /// than there are clauses.
+    starts: Vec<usize>,
+    /// The same literals as `variable << 1 | negated`, at the same positions.
+    packed: Vec<u32>,
+    /// Consecutive clauses grouped by whether the kernel's 3-literal path applies.
+    runs: Vec<Run>,
+    /// Each variable's occurrences, for the kernel's variable-by-variable sums.
+    /// Built on first use and dropped when a clause is added.
+    by_variable: std::sync::OnceLock<Option<crate::kernel::ByVariable>>,
 }
+
+/// A stretch of consecutive clauses that the derivative kernel treats alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Run {
+    /// Index of the first clause.
+    pub start: usize,
+    /// Number of clauses.
+    pub len: usize,
+    /// Every clause has exactly three literals on three different variables.
+    pub three: bool,
+}
+
+/// Largest variable index the packed form can hold.
+const MAX_PACKED_VAR: usize = (u32::MAX >> 1) as usize;
 
 impl Formula {
     pub fn new(num_vars: usize, raw_clauses: Vec<Vec<i32>>) -> Self {
-        let clauses = raw_clauses
-            .into_iter()
-            .map(|clause| {
-                clause
-                    .into_iter()
-                    .map(|lit| {
-                        let var_idx = (lit.unsigned_abs() as usize) - 1;
-                        let polarity = if lit > 0 { 1.0 } else { -1.0 };
-                        (var_idx, polarity)
-                    })
-                    .collect()
-            })
-            .collect();
-
-        Formula { num_vars, clauses }
+        let total: usize = raw_clauses.iter().map(Vec::len).sum();
+        let mut formula = Formula {
+            num_vars,
+            lits: Vec::with_capacity(total),
+            starts: Vec::with_capacity(raw_clauses.len() + 1),
+            packed: Vec::with_capacity(total),
+            runs: Vec::new(),
+            by_variable: std::sync::OnceLock::new(),
+        };
+        formula.starts.push(0);
+        for clause in &raw_clauses {
+            formula.add_clause(clause);
+        }
+        formula
     }
 
     /// Convert back to raw signed literal clauses (1-based).
     /// Used to feed into the preprocessing pipeline.
     pub fn into_raw_clauses(self) -> Vec<Vec<i32>> {
-        self.clauses
-            .into_iter()
-            .map(|clause| {
-                clause
-                    .into_iter()
-                    .map(|(var_idx, polarity)| {
+        (0..self.num_clauses())
+            .map(|m| {
+                self.clause(m)
+                    .iter()
+                    .map(|&(var_idx, polarity)| {
                         let var = (var_idx + 1) as i32;
                         if polarity > 0.0 { var } else { -var }
                     })
@@ -47,48 +70,105 @@ impl Formula {
 
     #[inline]
     pub fn num_clauses(&self) -> usize {
-        self.clauses.len()
+        self.starts.len() - 1
     }
 
     #[inline]
     pub fn clause(&self, m: usize) -> &[(usize, f64)] {
-        &self.clauses[m]
+        &self.lits[self.starts[m]..self.starts[m + 1]]
     }
 
     #[inline]
     #[allow(dead_code)]
     pub fn clause_width(&self, m: usize) -> usize {
-        self.clauses[m].len()
+        self.starts[m + 1] - self.starts[m]
     }
 
     /// Maximum clause width across all clauses (k in k-SAT).
     pub fn max_clause_width(&self) -> usize {
-        self.clauses.iter().map(|c| c.len()).max().unwrap_or(0)
+        self.starts.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0)
     }
 
     /// Total number of literals over all clauses.
     pub fn total_literals(&self) -> usize {
-        self.clauses.iter().map(|c| c.len()).sum()
+        self.lits.len()
     }
 
     /// Add a clause to the formula (raw 1-based signed literals).
     /// Used for incorporating learned clauses from CaDiCaL.
+    ///
+    /// Panics on a literal that is 0 or names a variable above `num_vars`: the
+    /// derivative kernel reads voltages by these indices without a bounds check.
     pub fn add_clause(&mut self, raw_clause: &[i32]) {
-        let clause: Vec<(usize, f64)> = raw_clause
-            .iter()
-            .map(|&lit| {
-                let var_idx = (lit.unsigned_abs() as usize) - 1;
-                let polarity = if lit > 0 { 1.0 } else { -1.0 };
-                (var_idx, polarity)
-            })
-            .collect();
-        self.clauses.push(clause);
+        self.by_variable.take();
+        let first = self.lits.len();
+        for &lit in raw_clause {
+            assert!(lit != 0, "literal 0 in a clause");
+            let var_idx = (lit.unsigned_abs() as usize) - 1;
+            assert!(
+                var_idx < self.num_vars && var_idx <= MAX_PACKED_VAR,
+                "literal {lit} names a variable beyond the formula's {} variables",
+                self.num_vars
+            );
+            let polarity = if lit > 0 { 1.0 } else { -1.0 };
+            self.lits.push((var_idx, polarity));
+            self.packed.push(((var_idx as u32) << 1) | u32::from(lit < 0));
+        }
+        self.starts.push(self.lits.len());
+
+        let c = &self.lits[first..];
+        let three = c.len() == 3 && c[0].0 != c[1].0 && c[0].0 != c[2].0 && c[1].0 != c[2].0;
+        match self.runs.last_mut() {
+            Some(run) if run.three == three => run.len += 1,
+            _ => self.runs.push(Run {
+                start: self.starts.len() - 2,
+                len: 1,
+                three,
+            }),
+        }
+    }
+
+    /// Literal offsets per clause, for the derivative kernel.
+    #[inline]
+    pub(crate) fn starts(&self) -> &[usize] {
+        &self.starts
+    }
+
+    /// Literals as `variable << 1 | negated`, for the derivative kernel. Every
+    /// variable index is below `num_vars`.
+    #[inline]
+    pub(crate) fn packed(&self) -> &[u32] {
+        &self.packed
+    }
+
+    /// Runs of like clauses, in clause order, covering every clause once.
+    #[inline]
+    pub(crate) fn runs(&self) -> &[Run] {
+        &self.runs
+    }
+
+    /// Each variable's occurrences in clause order, for the derivative kernel.
+    /// None for a formula with too many literals to index.
+    pub(crate) fn by_variable(&self) -> Option<&crate::kernel::ByVariable> {
+        self.by_variable
+            .get_or_init(|| crate::kernel::ByVariable::build(self))
+            .as_ref()
+    }
+
+    /// Bytes the formula holds on the heap, for the memory estimate: 20 per
+    /// literal and 8 per clause, plus the kernel's occurrence table once built.
+    pub fn heap_bytes(&self) -> usize {
+        self.lits.len() * 16
+            + self.packed.len() * 4
+            + self.starts.len() * 8
+            + self.runs.len() * std::mem::size_of::<Run>()
+            + self.by_variable.get().and_then(Option::as_ref).map_or(0, |t| t.heap_bytes())
     }
 
     /// Verify a Boolean assignment satisfies the formula.
     pub fn verify(&self, assignment: &[bool]) -> bool {
-        self.clauses.iter().all(|clause| {
-            clause.iter().any(|&(var_idx, polarity)| {
+        (0..self.num_clauses()).all(|m| {
+            self.clause(m).iter().any(|&(var_idx, polarity)| {
                 let val = assignment[var_idx];
                 (polarity > 0.0 && val) || (polarity < 0.0 && !val)
             })
@@ -138,5 +218,48 @@ mod tests {
         assert!(!f.verify(&[true, false]));
         assert!(!f.verify(&[false, true]));
         assert!(!f.verify(&[false, false]));
+    }
+
+    #[test]
+    fn test_runs_cover_every_clause_in_order() {
+        // 3 literals on 3 variables; a repeated variable; widths 2 and 4; then 3 again.
+        let mut f = Formula::new(
+            5,
+            vec![
+                vec![1, -2, 3],
+                vec![2, 3, -4],
+                vec![1, 1, 3],
+                vec![1, -1, 4],
+                vec![1, 2],
+                vec![1, 2, 3, 4],
+                vec![-3, 4, 5],
+            ],
+        );
+        f.add_clause(&[-1, -2, -5]);
+        f.add_clause(&[]);
+        let want = [(0, 2, true), (2, 4, false), (6, 2, true), (8, 1, false)];
+        let got: Vec<_> = f.runs().iter().map(|r| (r.start, r.len, r.three)).collect();
+        assert_eq!(got, want);
+        assert_eq!(f.starts().len(), f.num_clauses() + 1);
+        for m in 0..f.num_clauses() {
+            let packed = &f.packed()[f.starts()[m]..f.starts()[m + 1]];
+            let unpacked: Vec<(usize, f64)> = packed
+                .iter()
+                .map(|&p| ((p >> 1) as usize, if p & 1 == 1 { -1.0 } else { 1.0 }))
+                .collect();
+            assert_eq!(unpacked, f.clause(m));
+        }
+    }
+
+    #[test]
+    fn test_round_trip_keeps_clauses() {
+        let raw = vec![vec![1, -2, 3], vec![], vec![-1], vec![2, 2, -3, 1]];
+        assert_eq!(Formula::new(3, raw.clone()).into_raw_clauses(), raw);
+    }
+
+    #[test]
+    #[should_panic(expected = "beyond the formula")]
+    fn test_literal_above_num_vars_is_refused() {
+        Formula::new(2, vec![vec![1, 3]]);
     }
 }
