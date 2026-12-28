@@ -101,6 +101,26 @@ BP solved every planted formula here in under 0.6 s except one (b-750-11,
 which SpinSAT solves). It does not help on unsatisfiable formulas: there the
 cost is the portfolio's (Kissat's time doubles), plus about 0.3 s for BP.
 
+## The SpinSAT lane's settings (2026-12-28)
+
+`run_hybrid.sh` runs SpinSAT with `--preset planted` (zeta 0.003, the paper's rigidity, no
+restarts, the PAWS finisher), starts it only after Kissat has had 10% of the limit alone
+(`--spinsat-delay 500`), and then gives it a quarter of the core (`--spinsat-share 0.25`).
+Sean chose this lane on 2026-12-28 over Sparrow and an empty slot.
+
+Fresh formulas, Xeon 2.1 GHz cloud container, simulated from solo runs (plan fixed before the
+runs; scaled to a 60 s and 100 s limit, so the delay was 6 s and 10 s):
+
+| Entry after BP and Kissat | Fresh hard planted 3-SAT solved (48, Barthel 4.3, p0 .105-.12, N 1000/2000, 60 s) |
+|---|---|
+| nothing in the slot | 10 |
+| SpinSAT `--preset planted`, v0.5.15 speed | 13 |
+| SpinSAT `--preset planted`, with the faster kernels of PR 84 | 15 |
+| Sparrow (for comparison) | 18 |
+
+Cost on 48 fresh unsatisfiable random 3-SAT formulas (ratio 4.6, 100 s): +4.46 s PAR-2
+[1.47, 9.52] with this schedule, against +13.03 [8.03, 19.03] for a plain 50/50 split.
+
 ## Measurements (2026-12-27)
 
 Cloud container, Xeon @ 2.1 GHz, 4 jobs on 4 cores; Kissat 100 s, SpinSAT its

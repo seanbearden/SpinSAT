@@ -649,21 +649,29 @@ fn main() {
         // Derivatives: dv(N) + dx_s(M) + dx_l(M) + c_m(M) = N + 3M f64s
         // ScratchBuffers (non-Euler): tmp_state(N+3M) + 3×Derivatives(3×(N+3M)) = 4N+12M f64s
         // best_voltages: N f64s
-        // Formula: each clause is its own Vec<(usize, f64)>: 16 bytes per literal
-        // plus a 24-byte Vec header. Sized by the literals present, not by the
-        // widest clause: one 888-literal clause among millions of short ones
-        // used to inflate this estimate from under 1 GB to 99 GB.
+        // Formula: one flat list, 20 bytes per literal and 8 per clause, plus
+        // its list of clause runs (`Formula::heap_bytes`). Sized by the
+        // literals present, not by the widest clause: one 888-literal clause
+        // among millions of short ones used to inflate this estimate from
+        // under 1 GB to 99 GB. The kernel's buffer for sums by variable is
+        // used only below 32,768 literals (under 1 MB) and is not counted.
         let solver_floats = if is_euler_only {
             3 * n + 7 * m // DmmState + Derivs + best_voltages
         } else {
             7 * n + 19 * m // + ScratchBuffers
         };
         let solver_bytes = solver_floats * 8;
-        let formula_bytes = formula.total_literals() as u64 * 16 + m * 24;
+        let formula_bytes = formula.heap_bytes() as u64;
         let estimated_bytes = solver_bytes + formula_bytes;
         let estimated_mb = estimated_bytes / (1024 * 1024);
 
         eprintln!("c Memory estimate: ~{} MB (n={}, m={}, k={})", estimated_mb, n, m, k);
+        let kernel = spinsat::kernel::Kernel::best();
+        let sums = match spinsat::kernel::Sums::best(kernel, &formula) {
+            spinsat::kernel::Sums::ByClause => "by clause",
+            spinsat::kernel::Sums::ByVariable => "by variable",
+        };
+        eprintln!("c Kernel: {} (sums {})", kernel.name(), sums);
 
         // Conservative limit: 28 GB (competition machines have 30 GB)
         let max_bytes: u64 = 28 * 1024 * 1024 * 1024;

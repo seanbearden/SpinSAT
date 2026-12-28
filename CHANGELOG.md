@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.18](https://github.com/seanbearden/SpinSAT/compare/v0.5.17...v0.5.18) - 2026-12-28
+
+### Added
+
+- turn on the SpinSAT lane with --preset planted, a 500 s delay and a quarter share
+
+### Other
+
+- compute derivatives with bit-identical scalar, AVX2 and AVX-512 kernels
+
+## [0.5.17](https://github.com/seanbearden/SpinSAT/compare/v0.5.16...v0.5.17) - 2026-12-28
+
+### Added
+
+- --preset planted for spinsat and --spinsat-delay for spinsat-hybrid
+- optional belief-propagation first stage in spinsat-hybrid
+
+### Other
+
+- prove exactly what Proposition 1's reduction gives, and a counterexample to the three-number law
+
 ## [0.5.16](https://github.com/seanbearden/SpinSAT/compare/v0.5.15...v0.5.16) - 2026-12-28
 
 ### Added

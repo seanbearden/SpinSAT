@@ -70,6 +70,10 @@ source of proven optima. Loandra, CCLS, DeciLS and SATLike could not be fetched 
 its own core. Every solver gets 20 s of wall clock per file from process start, parsing included. These seconds
 are not converted to any evaluation's hardware or time limit.
 
+The SpinSAT binary under test was built once from commit `9d9e9e9` (version 0.5.15) and not rebuilt during the
+test. A build of this branch after merging `main` at 0.5.18 printed the same sequence of costs on one set D file
+(3 s, seed 1); nothing else was rerun with it.
+
 **Files (67).**
 
 | set | files | what |
