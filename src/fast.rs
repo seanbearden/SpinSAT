@@ -31,7 +31,7 @@
 
 use crate::dmm::{Derivatives, DmmState, Params};
 use crate::formula::Formula;
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, Reads};
 
 /// Clauses per block: the number of 32-bit lanes in a 512-bit register.
 const LANES: usize = 16;
@@ -287,6 +287,8 @@ pub struct FastEuler<'a> {
     c: Vec<f32>,
     /// Which implementation steps: `Scalar` is the portable code.
     imp: Kernel,
+    /// How the wide implementations read scattered numbers.
+    reads: Reads,
 }
 
 /// `a` if it is the smaller, else `b`: what `_mm512_min_ps(a, b)` returns.
@@ -331,6 +333,7 @@ impl<'a> FastEuler<'a> {
     /// portable code. On a machine that cannot run `kernel`, the portable
     /// code is used.
     pub fn with_kernel(lay: &'a FastLayout, state: &DmmState, params: &Params, kernel: Kernel) -> FastEuler<'a> {
+        let imp = if Kernel::available().contains(&kernel) { kernel } else { Kernel::Scalar };
         let mut f = FastEuler {
             lay,
             p: Consts {
@@ -350,10 +353,18 @@ impl<'a> FastEuler<'a> {
             xl: vec![1.0; lay.mem],
             al: vec![1.0; lay.mem],
             c: vec![0.0; lay.mem],
-            imp: if Kernel::available().contains(&kernel) { kernel } else { Kernel::Scalar },
+            imp,
+            reads: Reads::best(imp),
         };
         f.load(state);
         f
+    }
+
+    /// Read scattered numbers this way instead of the one timed to be faster.
+    /// The results are the same.
+    pub fn reading(mut self, reads: Reads) -> Self {
+        self.reads = reads;
+        self
     }
 
     /// Name of the implementation in use.
@@ -434,8 +445,18 @@ impl<'a> FastEuler<'a> {
         match self.imp {
             // Safety: `imp` names only what the CPU has (see `with_kernel`),
             // and the layout bounds every index (see `FastLayout::build`).
-            Kernel::Avx512 => return unsafe { self.step_avx512() },
-            Kernel::Avx2 => return unsafe { self.step_avx2() },
+            Kernel::Avx512 => {
+                return match self.reads {
+                    Reads::Gather => unsafe { self.step_avx512::<true>() },
+                    Reads::Loads => unsafe { self.step_avx512::<false>() },
+                }
+            }
+            Kernel::Avx2 => {
+                return match self.reads {
+                    Reads::Gather => unsafe { self.step_avx2::<true>() },
+                    Reads::Loads => unsafe { self.step_avx2::<false>() },
+                }
+            }
             Kernel::Scalar => {}
         }
         self.step_portable()
@@ -582,11 +603,11 @@ impl<'a> FastEuler<'a> {
     /// The step with AVX2: eight clauses at once, so a block of sixteen is
     /// two halves. A block's clauses share no variable, so the halves add
     /// into different entries of `dv` and the sums are those of the other
-    /// two implementations. AVX2 has no scatter: the sums are read with a
-    /// gather, added, and written back one by one. No fused multiply-add.
+    /// two implementations. AVX2 has no scatter: the sums are read
+    /// together, added, and written back one by one. No fused multiply-add.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn step_avx2(&mut self) -> (f32, usize, f32) {
+    unsafe fn step_avx2<const GATHER: bool>(&mut self) -> (f32, usize, f32) {
         use std::arch::x86_64::*;
         const HALF: usize = LANES / 2;
         let lay = self.lay;
@@ -598,11 +619,13 @@ impl<'a> FastEuler<'a> {
         let dvp = self.dv.as_mut_ptr();
         let mut unsat = 0usize;
         let flipv = |x: __m256, s: __m256i| _mm256_xor_ps(x, _mm256_castsi256_ps(s));
-        let literal = |idx: __m256i, s: __m256i| _mm256_mul_ps(half, _mm256_sub_ps(one, flipv(_mm256_i32gather_ps::<4>(vp, idx), s)));
+        let literal = |at: *const u32, idx: __m256i, s: __m256i| {
+            _mm256_mul_ps(half, _mm256_sub_ps(one, flipv(read8::<GATHER>(vp, idx, at), s)))
+        };
         // dv[idx] += g, lane by lane; `at` points at the eight indices.
         let add_into = |at: *const u32, idx: __m256i, g: __m256| {
             let mut sums = [0.0f32; HALF];
-            _mm256_storeu_ps(sums.as_mut_ptr(), _mm256_add_ps(_mm256_i32gather_ps::<4>(dvp, idx), g));
+            _mm256_storeu_ps(sums.as_mut_ptr(), _mm256_add_ps(read8::<GATHER>(dvp, idx, at), g));
             for (t, &sum) in sums.iter().enumerate() {
                 *dvp.add(*at.add(t) as usize) = sum;
             }
@@ -616,7 +639,9 @@ impl<'a> FastEuler<'a> {
             let s0 = _mm256_loadu_si256(b.sign[0].as_ptr().add(i) as *const _);
             let s1 = _mm256_loadu_si256(b.sign[1].as_ptr().add(i) as *const _);
             let s2 = _mm256_loadu_si256(b.sign[2].as_ptr().add(i) as *const _);
-            let (l0, l1, l2) = (literal(i0, s0), literal(i1, s1), literal(i2, s2));
+            let l0 = literal(b.idx[0].as_ptr().add(i), i0, s0);
+            let l1 = literal(b.idx[1].as_ptr().add(i), i1, s1);
+            let l2 = literal(b.idx[2].as_ptr().add(i), i2, s2);
             let (m01, m02, m12) = (_mm256_min_ps(l0, l1), _mm256_min_ps(l0, l2), _mm256_min_ps(l1, l2));
             let c = _mm256_min_ps(m01, l2);
             _mm256_storeu_ps(self.c.as_mut_ptr().add(i), c);
@@ -654,7 +679,7 @@ impl<'a> FastEuler<'a> {
             for k in 0..6 {
                 idx[k] = _mm256_loadu_si256(b.idx[k].as_ptr().add(j) as *const _);
                 sgn[k] = _mm256_loadu_si256(b.sign[k].as_ptr().add(j) as *const _);
-                let l = literal(idx[k], sgn[k]);
+                let l = literal(b.idx[k].as_ptr().add(j), idx[k], sgn[k]);
                 let lt = _mm256_cmp_ps::<_CMP_LT_OQ>(l, mn);
                 sec = _mm256_blendv_ps(_mm256_min_ps(l, sec), mn, lt);
                 at = _mm256_blendv_epi8(at, _mm256_set1_epi32(k as i32), _mm256_castps_si256(lt));
@@ -733,7 +758,7 @@ impl<'a> FastEuler<'a> {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f")]
-    unsafe fn step_avx512(&mut self) -> (f32, usize, f32) {
+    unsafe fn step_avx512<const GATHER: bool>(&mut self) -> (f32, usize, f32) {
         use std::arch::x86_64::*;
         let lay = self.lay;
         let p = self.p;
@@ -753,9 +778,9 @@ impl<'a> FastEuler<'a> {
             let s0 = _mm512_loadu_si512(b.sign[0].as_ptr().add(i) as *const _);
             let s1 = _mm512_loadu_si512(b.sign[1].as_ptr().add(i) as *const _);
             let s2 = _mm512_loadu_si512(b.sign[2].as_ptr().add(i) as *const _);
-            let l0 = _mm512_mul_ps(half, _mm512_sub_ps(one, flipv(_mm512_i32gather_ps::<4>(i0, vp), s0)));
-            let l1 = _mm512_mul_ps(half, _mm512_sub_ps(one, flipv(_mm512_i32gather_ps::<4>(i1, vp), s1)));
-            let l2 = _mm512_mul_ps(half, _mm512_sub_ps(one, flipv(_mm512_i32gather_ps::<4>(i2, vp), s2)));
+            let l0 = _mm512_mul_ps(half, _mm512_sub_ps(one, flipv(read16::<GATHER>(vp, i0, b.idx[0].as_ptr().add(i)), s0)));
+            let l1 = _mm512_mul_ps(half, _mm512_sub_ps(one, flipv(read16::<GATHER>(vp, i1, b.idx[1].as_ptr().add(i)), s1)));
+            let l2 = _mm512_mul_ps(half, _mm512_sub_ps(one, flipv(read16::<GATHER>(vp, i2, b.idx[2].as_ptr().add(i)), s2)));
             let (m01, m02, m12) = (_mm512_min_ps(l0, l1), _mm512_min_ps(l0, l2), _mm512_min_ps(l1, l2));
             let c = _mm512_min_ps(m01, l2);
             _mm512_storeu_ps(self.c.as_mut_ptr().add(i), c);
@@ -778,9 +803,9 @@ impl<'a> FastEuler<'a> {
             // A block's clauses share no variable, so the sixteen sums of each
             // scatter go to sixteen different places (the pads apart, which
             // nothing reads).
-            _mm512_i32scatter_ps::<4>(dvp, i0, _mm512_add_ps(_mm512_i32gather_ps::<4>(i0, dvp), flipv(g0, s0)));
-            _mm512_i32scatter_ps::<4>(dvp, i1, _mm512_add_ps(_mm512_i32gather_ps::<4>(i1, dvp), flipv(g1, s1)));
-            _mm512_i32scatter_ps::<4>(dvp, i2, _mm512_add_ps(_mm512_i32gather_ps::<4>(i2, dvp), flipv(g2, s2)));
+            _mm512_i32scatter_ps::<4>(dvp, i0, _mm512_add_ps(read16::<GATHER>(dvp, i0, b.idx[0].as_ptr().add(i)), flipv(g0, s0)));
+            _mm512_i32scatter_ps::<4>(dvp, i1, _mm512_add_ps(read16::<GATHER>(dvp, i1, b.idx[1].as_ptr().add(i)), flipv(g1, s1)));
+            _mm512_i32scatter_ps::<4>(dvp, i2, _mm512_add_ps(read16::<GATHER>(dvp, i2, b.idx[2].as_ptr().add(i)), flipv(g2, s2)));
             i += LANES;
         }
 
@@ -795,7 +820,7 @@ impl<'a> FastEuler<'a> {
             for k in 0..6 {
                 idx[k] = _mm512_loadu_si512(b.idx[k].as_ptr().add(j) as *const _);
                 sgn[k] = _mm512_loadu_si512(b.sign[k].as_ptr().add(j) as *const _);
-                let l = _mm512_mul_ps(half, _mm512_sub_ps(one, flipv(_mm512_i32gather_ps::<4>(idx[k], vp), sgn[k])));
+                let l = _mm512_mul_ps(half, _mm512_sub_ps(one, flipv(read16::<GATHER>(vp, idx[k], b.idx[k].as_ptr().add(j)), sgn[k])));
                 let lt = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(l, mn);
                 sec = _mm512_mask_blend_ps(lt, _mm512_min_ps(l, sec), mn);
                 at = _mm512_mask_blend_epi32(lt, at, _mm512_set1_epi32(k as i32));
@@ -816,7 +841,7 @@ impl<'a> FastEuler<'a> {
                 let here = _mm512_cmpeq_epi32_mask(at, _mm512_set1_epi32(k as i32));
                 let plain = _mm512_mul_ps(fs, _mm512_mask_blend_ps(here, mn, sec));
                 let g = _mm512_mask_add_ps(plain, here, plain, h);
-                _mm512_i32scatter_ps::<4>(dvp, idx[k], _mm512_add_ps(_mm512_i32gather_ps::<4>(idx[k], dvp), flipv(g, sgn[k])));
+                _mm512_i32scatter_ps::<4>(dvp, idx[k], _mm512_add_ps(read16::<GATHER>(dvp, idx[k], b.idx[k].as_ptr().add(j)), flipv(g, sgn[k])));
             }
             j += LANES;
         }
@@ -879,6 +904,43 @@ impl FastLayout {
         };
         (c != NONE).then_some(c as usize)
     }
+}
+
+/// `base[at[k]]` for eight lanes; `idx` holds the same eight indices.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn read8<const GATHER: bool>(
+    base: *const f32,
+    idx: std::arch::x86_64::__m256i,
+    at: *const u32,
+) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    if GATHER {
+        return _mm256_i32gather_ps::<4>(base, idx);
+    }
+    // Volatile only so that the compiler keeps eight loads: written plainly,
+    // it recognizes the pattern and emits the gather this branch avoids.
+    let x = |k: usize| std::ptr::read_volatile(base.add(*at.add(k) as usize));
+    _mm256_setr_ps(x(0), x(1), x(2), x(3), x(4), x(5), x(6), x(7))
+}
+
+/// The same for sixteen lanes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn read16<const GATHER: bool>(
+    base: *const f32,
+    idx: std::arch::x86_64::__m512i,
+    at: *const u32,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    if GATHER {
+        return _mm512_i32gather_ps::<4>(idx, base);
+    }
+    let lo = _mm512_castps_pd(_mm512_castps256_ps512(read8::<false>(base, _mm256_setzero_si256(), at)));
+    let hi = _mm256_castps_pd(read8::<false>(base, _mm256_setzero_si256(), at.add(8)));
+    _mm512_castpd_ps(_mm512_insertf64x4::<1>(lo, hi))
 }
 
 #[cfg(test)]

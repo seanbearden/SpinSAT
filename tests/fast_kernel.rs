@@ -16,7 +16,7 @@ use spinsat::dmm::{count_unsat, Derivatives, DmmState, Params};
 use spinsat::fast::{FastEuler, FastLayout};
 use spinsat::formula::Formula;
 use spinsat::integrator::euler_step;
-use spinsat::kernel::Kernel;
+use spinsat::kernel::{Kernel, Reads};
 use spinsat::solver::{solve, SolveResult, SolverConfig};
 
 struct Rng(u64);
@@ -188,40 +188,48 @@ fn one_step_matches_the_default_kernel_to_single_precision() {
 /// The portable code, the AVX2 code and the AVX-512 code are the same function.
 #[test]
 fn portable_avx2_and_avx512_return_the_same_bits() {
-    let fast: Vec<Kernel> =
+    let wide: Vec<Kernel> =
         [Kernel::Avx2, Kernel::Avx512].into_iter().filter(|k| Kernel::available().contains(k)).collect();
-    if fast.len() < 2 {
-        eprintln!("this machine tests the portable fast kernel against {fast:?} only");
+    if wide.len() < 2 {
+        eprintln!("this machine tests the portable fast kernel against {wide:?} only");
     }
-    for kernel in fast {
-        for (name, f) in formulas() {
-            for (pi, params) in param_sets().into_iter().enumerate() {
-                let (n, m) = (f.num_vars, f.num_clauses());
-                let lay = FastLayout::build(&f).unwrap();
-                let mut start = DmmState::new(&f, 5, &params);
-                start.init_short_memory(&f);
-                let (mut sa, mut sb) = (start.clone(), start.clone());
-                let (mut da, mut db) = (Derivatives::new(n, m), Derivatives::new(n, m));
-                let mut a = FastEuler::with_kernel(&lay, &sa, &params, Kernel::Scalar);
-                let mut b = FastEuler::with_kernel(&lay, &sb, &params, kernel);
-                assert_eq!((a.name(), b.name()), ("portable", kernel.name()));
-                for step in 0..3000 {
-                    let ia = a.step(&mut sa, &params, &mut da);
-                    let ib = b.step(&mut sb, &params, &mut db);
-                    let what = format!("{}, {name}, params {pi}, step {step}", kernel.name());
-                    assert_eq!(ia.dt.to_bits(), ib.dt.to_bits(), "{what}: dt");
-                    assert_eq!(ia.unsat, ib.unsat, "{what}: violated clauses");
-                    assert_eq!(ia.peak_xl.to_bits(), ib.peak_xl.to_bits(), "{what}: peak x_l");
-                    if step % 97 == 0 || step == 2999 {
-                        a.store(&mut sa, &mut da);
-                        b.store(&mut sb, &mut db);
-                        assert_eq!(bits(&sa.v), bits(&sb.v), "{what}: v");
-                        assert_eq!(bits(&sa.x_s), bits(&sb.x_s), "{what}: x_s");
-                        assert_eq!(bits(&sa.x_l), bits(&sb.x_l), "{what}: x_l");
-                        assert_eq!(bits(&sa.alpha_m), bits(&sb.alpha_m), "{what}: alpha_m");
-                        assert_eq!(bits(&da.c_m), bits(&db.c_m), "{what}: c_m");
-                        assert_eq!(sa.t.to_bits(), sb.t.to_bits(), "{what}: t");
-                    }
+    std::thread::scope(|scope| {
+        for kernel in wide {
+            for reads in [Reads::Gather, Reads::Loads] {
+                scope.spawn(move || same_bits_as_portable(kernel, reads));
+            }
+        }
+    });
+}
+
+fn same_bits_as_portable(kernel: Kernel, reads: Reads) {
+    for (name, f) in formulas() {
+        for (pi, params) in param_sets().into_iter().enumerate() {
+            let (n, m) = (f.num_vars, f.num_clauses());
+            let lay = FastLayout::build(&f).unwrap();
+            let mut start = DmmState::new(&f, 5, &params);
+            start.init_short_memory(&f);
+            let (mut sa, mut sb) = (start.clone(), start.clone());
+            let (mut da, mut db) = (Derivatives::new(n, m), Derivatives::new(n, m));
+            let mut a = FastEuler::with_kernel(&lay, &sa, &params, Kernel::Scalar);
+            let mut b = FastEuler::with_kernel(&lay, &sb, &params, kernel).reading(reads);
+            assert_eq!((a.name(), b.name()), ("portable", kernel.name()));
+            for step in 0..3000 {
+                let ia = a.step(&mut sa, &params, &mut da);
+                let ib = b.step(&mut sb, &params, &mut db);
+                let what = format!("{} {reads:?}, {name}, params {pi}, step {step}", kernel.name());
+                assert_eq!(ia.dt.to_bits(), ib.dt.to_bits(), "{what}: dt");
+                assert_eq!(ia.unsat, ib.unsat, "{what}: violated clauses");
+                assert_eq!(ia.peak_xl.to_bits(), ib.peak_xl.to_bits(), "{what}: peak x_l");
+                if step % 97 == 0 || step == 2999 {
+                    a.store(&mut sa, &mut da);
+                    b.store(&mut sb, &mut db);
+                    assert_eq!(bits(&sa.v), bits(&sb.v), "{what}: v");
+                    assert_eq!(bits(&sa.x_s), bits(&sb.x_s), "{what}: x_s");
+                    assert_eq!(bits(&sa.x_l), bits(&sb.x_l), "{what}: x_l");
+                    assert_eq!(bits(&sa.alpha_m), bits(&sb.alpha_m), "{what}: alpha_m");
+                    assert_eq!(bits(&da.c_m), bits(&db.c_m), "{what}: c_m");
+                    assert_eq!(sa.t.to_bits(), sb.t.to_bits(), "{what}: t");
                 }
             }
         }

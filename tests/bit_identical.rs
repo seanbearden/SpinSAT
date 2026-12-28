@@ -15,7 +15,7 @@
 use spinsat::dmm::{compute_derivatives, Derivatives, DmmState, Params};
 use spinsat::formula::Formula;
 use spinsat::integrator::euler_step;
-use spinsat::kernel::{compute_derivatives_in, euler_update, max_abs, max_with, Kernel, Sums};
+use spinsat::kernel::{compute_derivatives_using, euler_update, max_abs, max_with, Kernel, Reads, Sums};
 
 // --- v0.5.15, copied unchanged ---
 
@@ -307,12 +307,16 @@ fn param_sets() -> Vec<(&'static str, Params)> {
     ]
 }
 
-/// Every kernel this machine can run, with both orders of summation.
-fn every_way() -> Vec<(Kernel, Sums)> {
+/// Every kernel this machine can run, with both orders of summation and both
+/// ways of reading scattered numbers (the scalar kernel has only one).
+fn every_way() -> Vec<(Kernel, Sums, Reads)> {
     let mut ways = Vec::new();
     for kernel in Kernel::available() {
         for sums in [Sums::ByClause, Sums::ByVariable] {
-            ways.push((kernel, sums));
+            ways.push((kernel, sums, Reads::Loads));
+            if kernel != Kernel::Scalar {
+                ways.push((kernel, sums, Reads::Gather));
+            }
         }
     }
     ways
@@ -379,17 +383,17 @@ fn every_kernel_matches_the_original_loop_on_random_states() {
 
             let mut want = Derivatives::new(n, m);
             original_derivatives(&formula, &state, &params, &mut want);
-            for (kernel, sums) in every_way() {
+            for (kernel, sums, reads) in every_way() {
                 let mut got = Derivatives::new(n, m);
                 // Stale contents must be overwritten, not added to.
                 got.dv.fill(7.0);
-                compute_derivatives_in(kernel, sums, &formula, &state, &params, &mut got);
-                let what = format!("{} {sums:?} n={n} trial {trial}", kernel.name());
+                compute_derivatives_using(kernel, sums, reads, &formula, &state, &params, &mut got);
+                let what = format!("{} {sums:?} {reads:?} n={n} trial {trial}", kernel.name());
                 assert_same_derivs(&want, &got, &what);
                 // Again into the same buffers, as every later step does.
                 state.v[0] = -state.v[0];
                 original_derivatives(&formula, &state, &params, &mut want);
-                compute_derivatives_in(kernel, sums, &formula, &state, &params, &mut got);
+                compute_derivatives_using(kernel, sums, reads, &formula, &state, &params, &mut got);
                 assert_same_derivs(&want, &got, &format!("{what}, second call"));
                 state.v[0] = -state.v[0];
                 original_derivatives(&formula, &state, &params, &mut want);
@@ -412,17 +416,20 @@ fn every_kernel_follows_the_original_trajectory_step_for_step() {
     for (n, clauses, steps) in formulas {
         let formula = Formula::new(n, clauses.clone());
         let m = clauses.len();
+        let formula = &formula;
+        std::thread::scope(|scope| {
         for (name, params) in param_sets() {
-            for (kernel, sums) in every_way() {
-                let mut want = DmmState::new(&formula, 7, &params);
-                want.init_short_memory(&formula);
+            scope.spawn(move || {
+            for (kernel, sums, reads) in every_way() {
+                let mut want = DmmState::new(formula, 7, &params);
+                want.init_short_memory(formula);
                 let mut got = want.clone();
                 let mut d_want = Derivatives::new(n, m);
                 let mut d_got = Derivatives::new(n, m);
                 for step in 0..steps {
-                    let dt_want = original_euler_step(&formula, &mut want, &params, &mut d_want);
+                    let dt_want = original_euler_step(formula, &mut want, &params, &mut d_want);
 
-                    compute_derivatives_in(kernel, sums, &formula, &got, &params, &mut d_got);
+                    compute_derivatives_using(kernel, sums, reads, formula, &got, &params, &mut d_got);
                     let max_dv = max_abs(kernel, &d_got.dv);
                     let dt_got = if max_dv > 0.0 {
                         (params.dt_max.min(1.0 / max_dv)).max(params.dt_min)
@@ -435,13 +442,15 @@ fn every_kernel_follows_the_original_trajectory_step_for_step() {
                         got.adjust_alpha_m(&params);
                     }
 
-                    let what = format!("{} {sums:?} / {name} / n={n} / step {step}", kernel.name());
+                    let what = format!("{} {sums:?} {reads:?} / {name} / n={n} / step {step}", kernel.name());
                     assert_eq!(dt_want.to_bits(), dt_got.to_bits(), "{what}: dt");
                     assert_same_derivs(&d_want, &d_got, &what);
                     assert_same_state(&want, &got, &what);
                 }
             }
+            });
         }
+        });
     }
 }
 
@@ -511,11 +520,11 @@ fn a_clause_added_later_is_seen_by_every_kernel() {
     let params = Params::default();
     let mut rng = Rng(7);
     for added in [vec![1, -2, 3], vec![-4], vec![5, 5, -6], vec![7, -8, 9], vec![2, 3, 4, -5]] {
-        for (kernel, sums) in every_way() {
+        for (kernel, sums, reads) in every_way() {
             // Use the formula before the change, so anything cached exists.
             let state = DmmState::new(&formula, 1, &params);
             let mut d = Derivatives::new(n, formula.num_clauses());
-            compute_derivatives_in(kernel, sums, &formula, &state, &params, &mut d);
+            compute_derivatives_using(kernel, sums, reads, &formula, &state, &params, &mut d);
         }
         formula.add_clause(&added);
         let m = formula.num_clauses();
@@ -524,10 +533,10 @@ fn a_clause_added_later_is_seen_by_every_kernel() {
         state.x_l = (0..m).map(|_| rng.on_range(1.0, 50.0)).collect();
         let mut want = Derivatives::new(n, m);
         original_derivatives(&formula, &state, &params, &mut want);
-        for (kernel, sums) in every_way() {
+        for (kernel, sums, reads) in every_way() {
             let mut got = Derivatives::new(n, m);
-            compute_derivatives_in(kernel, sums, &formula, &state, &params, &mut got);
-            assert_same_derivs(&want, &got, &format!("{} {sums:?} after adding {added:?}", kernel.name()));
+            compute_derivatives_using(kernel, sums, reads, &formula, &state, &params, &mut got);
+            assert_same_derivs(&want, &got, &format!("{} {sums:?} {reads:?} after adding {added:?}", kernel.name()));
         }
     }
 }
