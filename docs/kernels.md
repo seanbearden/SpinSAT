@@ -10,7 +10,8 @@ versions of that computation and picks one when the solver starts:
 | `avx2` | x86-64 with AVX2 | 4 |
 | `avx512` | x86-64 with AVX-512F | 8 |
 
-The solver prints the one it uses: `c Kernel: avx512 (sums by variable)`.
+The solver prints the one it uses, how it forms the sums and how it reads the
+voltages: `c Kernel: avx512 (sums by variable, plain loads)`.
 
 ## Every kernel returns the same bits
 
@@ -68,6 +69,39 @@ neighboring clauses share variables. Both limits were set on one machine, with
 2 MB of second-level cache per core; neither has been measured on the
 competition's Xeon 8368, which has 1.25 MB.
 
+### Two ways to read the voltages
+
+A block of eight clauses needs eight voltages from eight places in memory. The
+wide kernels can read them with one gather instruction, or with eight plain
+loads. Both read the same numbers, so no bit of a result depends on it, but
+the cost does:
+
+| CPU | One gather of 8 doubles | 8 plain loads |
+|-----|-------------------------|---------------|
+| Ice Lake Xeon, 2.60 GHz, family 6, model 106 | 9.1 to 9.4 ns | 2.6 ns |
+
+On the 2.30 GHz Xeon (family 6, model 167) that most tables below come from,
+reading more with gathers made steps faster, so they must be much cheaper
+there; the instruction itself was not timed on that machine. A likely reason
+for the difference is Intel's 2023 microcode fix for
+[gather data sampling](https://docs.kernel.org/admin-guide/hw-vuln/gather_data_sampling.html).
+That is a guess: the virtual machine does not report whether it has the fix.
+
+The model number does not tell whether a machine has the slow gathers, so the
+solver times both ways when it starts, on a small built-in formula, and keeps
+the faster one (`Reads`). That takes about 0.2 ms, and up to about 3 ms where
+the two are close. `SPINSAT_READS=gather` or `loads` skips the timing. The
+fast kernel uses the same choice. In 2,000 launches on the Ice Lake machine,
+half of them with twice as many at once as it has cores, it chose plain loads
+every time. (A first version that stopped after 15 rounds chose wrong in 3 of
+40 launches with AVX-512: a core runs those instructions at a third of its
+speed for its first 0.1 to 1.5 ms.)
+
+The code reads through `read_volatile`, because the compiler otherwise
+recognizes eight loads and turns them back into a gather.
+
+### How often a block is free
+
 In random 3-SAT eight clauses rarely meet: they name 24 variables out of N, so
 the chance that no two agree is about exp(-252/N) (252 pairs of literals in
 different clauses). That is 0.36 at 250 variables, 0.60 at 500, 0.78 at 1,000
@@ -76,7 +110,8 @@ and 0.97 at 8,000.
 ## What is checked
 
 `tests/bit_identical.rs` carries a copy of the v0.5.15 loop and compares, bit
-for bit, on every kernel the test machine can run and both ways of summing:
+for bit, on every kernel the test machine can run, both ways of summing and
+both ways of reading:
 
 * derivatives on random states, including clauses of width 0 to 70, repeated
   variables, unused variables, 3-literal stretches of every length up to 20,
@@ -99,8 +134,9 @@ AVX2 versions).
 |----------------------|--------|--------|
 | `SPINSAT_KERNEL` | `scalar`, `avx2`, `avx512` | Use this kernel if the CPU supports it (otherwise the best available). With `--fast-kernel` it picks the fast kernel's version the same way (`scalar` = portable). |
 | `SPINSAT_SUMS` | `clause`, `variable` | Force the way sums are formed. |
+| `SPINSAT_READS` | `gather`, `loads` | Force the way voltages are read, in the default and the fast kernel. |
 
-Neither changes any result. They exist for timing and for checking one kernel
+None of them changes any result. They exist for timing and for checking one kernel
 against another.
 
 ## Measured speed
@@ -152,7 +188,14 @@ On large formulas the gain is smaller, because memory traffic dominates: at
 clause with AVX-512 and 51 ns with the scalar kernel. v0.5.15 was not timed at
 that size.
 
+This table and the next were measured where gathers are fast. See "Plain loads
+instead of gathers" for a machine where they are slow.
+
 ### Summing free blocks at once (after v0.5.21)
+
+**On a CPU with slow gathers this change alone made most steps slower**, which
+was found only after it was merged; the next section has the numbers and the
+fix. The gains below hold for the machine named here.
 
 Up to v0.5.21 "by clause" always added one clause after another, and with
 AVX-512 every formula above 32,768 literals (about 2,500 variables at ratio
@@ -197,9 +240,65 @@ bit. Program, formulas and rows: `tools/free-blocks/`.
   size in all 180 pairs (with the cutoff at 0.5; the two ways of summing
   return the same bits, so the cutoff cannot change them).
 
-The comparisons with the fast kernel below were made before this change. Its
-lead over the default AVX-512 kernel at 1,000 to 2,000 variables is now
-smaller by the gains in this table.
+### Plain loads instead of gathers
+
+Machine: a cloud container with an Intel Xeon at 2.60 GHz (Ice Lake, family 6,
+model 106, stepping 6, 1.25 MB of second-level cache per core, AVX-512), 4
+virtual CPUs. That is the generation of the competition's Xeon Platinum 8368,
+but not that machine, and whether gathers are slow there is not known.
+
+Method as in the last section, with three versions taking turns in one
+program: v0.5.21 (before free blocks), PR 95 (free blocks, gathers) and now
+(free blocks, plain loads). 14 formulas: ten competition files, two of each
+size to 2,000 variables, and one uniform formula of each larger size; 25 turns
+each, two rounds. Times are microseconds per Euler step. All three ended every
+run in the same state, bit for bit. The two rounds of one file differ by 1.6%
+(median), 14% for one in ten, 21% at worst.
+
+| Variables | avx512: v0.5.21, PR 95, now | Gain over each | avx2: v0.5.21, PR 95, now | Gain over each |
+|---|---|---|---|---|
+| 500 | 22.6, 22.6, 17.5 | 1.29x, 1.29x | 35.3, 51.1, 25.3 | 1.46x, 2.12x |
+| 750 | 34.0, 41.4, 24.8 | 1.37x, 1.67x | 42.8, 64.1, 26.6 | 1.61x, 2.42x |
+| 1,000 | 45.3, 56.5, 33.7 | 1.35x, 1.68x | 57.0, 86.6, 35.3 | 1.61x, 2.45x |
+| 1,500 | 70.4, 86.4, 49.0 | 1.43x, 1.74x | 89.3, 132, 55.1 | 1.60x, 2.38x |
+| 2,000 | 96.3, 115, 64.8 | 1.48x, 1.77x | 117, 175, 72.6 | 1.61x, 2.41x |
+| 3,000 | 160, 175, 101 | 1.58x, 1.74x | 180, 265, 113 | 1.61x, 2.35x |
+| 8,000 | 475, 513, 308 | 1.54x, 1.65x | 561, 797, 351 | 1.58x, 2.26x |
+| 20,000 | 1,603, 1,620, 1,224 | 1.33x, 1.33x | 1,843, 2,344, 1,341 | 1.40x, 1.82x |
+| 50,000 | 4,203, 3,905, 3,275 | 1.27x, 1.20x | 5,326, 6,069, 3,594 | 1.48x, 1.68x |
+
+* PR 95 against v0.5.21, from the same rows: up to 1.5 times slower with AVX2,
+  and 1.1 to 1.3 times slower with AVX-512 from 750 to 8,000 variables. Free
+  blocks read the sums with gathers too, so they doubled the slow part.
+* With plain loads the free blocks pay off here as well, and v0.5.21's own
+  gathers are gone too, which is why the new version beats both.
+
+The fast kernel (`--fast-kernel`), same machine, method and rows:
+
+| Variables | avx512: v0.5.21, PR 95, now | Gain over each | avx2: v0.5.21, PR 95, now | Gain over each |
+|---|---|---|---|---|
+| 500 | 18.7, 19.9, 14.2 | 1.32x, 1.39x | 28.4, 30.2, 13.1 | 2.16x, 2.30x |
+| 750 | 24.9, 25.2, 19.0 | 1.33x, 1.34x | 35.0, 34.9, 16.2 | 2.16x, 2.17x |
+| 1,000 | 35.5, 35.9, 28.3 | 1.28x, 1.30x | 54.1, 54.3, 28.1 | 1.97x, 1.97x |
+| 1,500 | 50.3, 50.9, 40.0 | 1.28x, 1.30x | 74.6, 74.1, 37.5 | 2.02x, 2.03x |
+| 2,000 | 62.6, 64.1, 48.9 | 1.27x, 1.29x | 94.2, 94.3, 51.0 | 1.86x, 1.86x |
+| 3,000 | 93.2, 92.5, 70.3 | 1.32x, 1.31x | 134, 134, 67.8 | 1.98x, 1.99x |
+| 8,000 | 273, 275, 213 | 1.29x, 1.28x | 472, 473, 296 | 1.60x, 1.58x |
+| 20,000 | 800, 810, 672 | 1.18x, 1.18x | 977, 990, 643 | 1.53x, 1.54x |
+| 50,000 | 2,283, 2,276, 2,094 | 1.10x, 1.08x | 2,674, 2,650, 2,037 | 1.32x, 1.31x |
+
+* Where gathers are fast, the solver keeps using them, through the same code
+  as before. With `SPINSAT_READS=gather` on the Ice Lake machine, the new
+  version runs at 0.99 to 1.03 times the speed of PR 95. The 2.30 GHz machine
+  itself was not available to time again.
+
+Program and rows: `tools/gather-cost/`.
+
+The comparisons with the fast kernel below were made before free blocks and
+plain loads. Its lead over the default kernel is smaller now. On the Ice Lake
+machine the two tables above put it at roughly 1.2 to 1.5 times with AVX-512
+and 1.2 to 1.9 times with AVX2 up to 8,000 variables; the two kernels did not
+take turns there, so those are rough.
 
 ## What is not done
 
@@ -326,8 +425,9 @@ half the runs lie within 1.1% of their file's median, but one in ten is more
 than 15% off, and a few differences of two short runs came out absurd (the
 5.9 is one such file). The medians agree between the two measurements; the
 ranges should not be leaned on. And this is an Intel CPU that also has
-AVX-512: the AVX2 code leans on the gather instruction, which is slower on
-some AMD CPUs (Zen 2 and Zen 3). It was not run on an AMD machine or on a
+AVX-512: the AVX2 code leaned on the gather instruction, which is slower on
+some AMD CPUs (Zen 2 and Zen 3); it now reads with plain loads where those are
+faster. It was not run on an AMD machine or on a
 CPU without AVX-512.
 
 The default kernel's speeds here are not the ones in the table further up

@@ -166,6 +166,79 @@ impl Sums {
     }
 }
 
+/// How the wide kernels read scattered numbers (the voltages of a block of
+/// clauses, and its entries of `dv`). Both give identical results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reads {
+    /// One gather instruction per vector.
+    Gather,
+    /// One plain load per number, put together into a vector.
+    Loads,
+}
+
+impl Reads {
+    /// The faster way on this machine for this kernel, unless the environment
+    /// variable `SPINSAT_READS` says `gather` or `loads`.
+    ///
+    /// The CPU model does not settle this: on some machines gathers are
+    /// several times slower than loads (measured on an Ice Lake Xeon: 9.2 ns
+    /// for eight numbers against 2.6 ns), probably from a security fix in
+    /// the microcode, which a virtual machine does not report. So the first
+    /// call times both on a small formula, usually in about 0.2 ms.
+    pub fn best(kernel: Kernel) -> Reads {
+        static ASKED: OnceLock<Option<Reads>> = OnceLock::new();
+        static AVX2: OnceLock<Reads> = OnceLock::new();
+        static AVX512: OnceLock<Reads> = OnceLock::new();
+        let asked = *ASKED.get_or_init(|| {
+            match std::env::var("SPINSAT_READS").ok()?.trim().to_ascii_lowercase().as_str() {
+                "gather" => Some(Reads::Gather),
+                "loads" => Some(Reads::Loads),
+                _ => None,
+            }
+        });
+        asked.unwrap_or_else(|| match kernel {
+            Kernel::Scalar => Reads::Loads,
+            _ if !kernel.runnable() => Reads::Loads,
+            Kernel::Avx2 => *AVX2.get_or_init(|| Reads::measure(kernel)),
+            Kernel::Avx512 => *AVX512.get_or_init(|| Reads::measure(kernel)),
+        })
+    }
+
+    /// Times the derivatives of a small formula both ways, in turns, and
+    /// compares the fastest time of each.
+    ///
+    /// A core runs AVX-512 at about a third of its speed for the first 0.1 to
+    /// 1.5 ms, and until then the two ways look alike. So a small lead does
+    /// not count: the timing ends when one way has led by a quarter for eight
+    /// rounds in a row, or after 400 rounds (about 3 ms), when the two are
+    /// close and either will do.
+    fn measure(kernel: Kernel) -> Reads {
+        const VARS: usize = 1009; // prime, so the strides below visit every variable
+        let clauses = (1..=512i32)
+            .map(|i| [i * 37, i * 101 + 1, i * 211 + 2].map(|x| x % VARS as i32 + 1).to_vec())
+            .collect();
+        let formula = Formula::new(VARS, clauses);
+        let params = Params::default();
+        let state = DmmState::new(&formula, 1, &params);
+        let mut derivs = Derivatives::new(VARS, formula.num_clauses());
+        let mut best = [std::time::Duration::MAX; 2];
+        let mut clear = 0;
+        for _ in 0..400 {
+            for (reads, best) in [Reads::Gather, Reads::Loads].into_iter().zip(&mut best) {
+                let start = std::time::Instant::now();
+                compute_derivatives_using(kernel, Sums::ByClause, reads, &formula, &state, &params, &mut derivs);
+                *best = start.elapsed().min(*best);
+            }
+            let (fast, slow) = (best[0].min(best[1]), best[0].max(best[1]));
+            clear = if slow > fast * 5 / 4 { clear + 1 } else { 0 };
+            if clear == 8 {
+                break;
+            }
+        }
+        if best[0] < best[1] { Reads::Gather } else { Reads::Loads }
+    }
+}
+
 /// Every variable's occurrences, laid out for `Sums::ByVariable`.
 ///
 /// Literal number p (counting through the clauses) writes its gradient term
@@ -388,6 +461,20 @@ pub fn compute_derivatives_in(
     params: &Params,
     derivs: &mut Derivatives,
 ) {
+    compute_derivatives_using(kernel, sums, Reads::best(kernel), formula, state, params, derivs)
+}
+
+/// The same, with the way of reading scattered numbers given too (the scalar
+/// kernel has only one).
+pub fn compute_derivatives_using(
+    kernel: Kernel,
+    sums: Sums,
+    reads: Reads,
+    formula: &Formula,
+    state: &DmmState,
+    params: &Params,
+    derivs: &mut Derivatives,
+) {
     let m = formula.num_clauses();
     let n = formula.num_vars;
     // The kernels index without bounds checks; these are the bounds.
@@ -463,17 +550,35 @@ pub fn compute_derivatives_in(
             #[cfg(target_arch = "x86_64")]
             (Kernel::Avx2, None) => {
                 io.dv.fill(0.0);
-                x86::avx2::<false>(formula, &p, &mut io);
+                match reads {
+                    Reads::Gather => x86::avx2::<false, true>(formula, &p, &mut io),
+                    Reads::Loads => x86::avx2::<false, false>(formula, &p, &mut io),
+                }
             }
             #[cfg(target_arch = "x86_64")]
-            (Kernel::Avx2, Some(t)) => x86::avx2_by_variable(formula, t, &p, &mut io),
+            (Kernel::Avx2, Some(t)) => {
+                match reads {
+                    Reads::Gather => x86::avx2::<true, true>(formula, &p, &mut io),
+                    Reads::Loads => x86::avx2::<true, false>(formula, &p, &mut io),
+                }
+                sum_by_variable(t, io.pairs, io.dv);
+            }
             #[cfg(target_arch = "x86_64")]
             (Kernel::Avx512, None) => {
                 io.dv.fill(0.0);
-                x86::avx512::<false>(formula, &p, &mut io);
+                match reads {
+                    Reads::Gather => x86::avx512::<false, true>(formula, &p, &mut io),
+                    Reads::Loads => x86::avx512::<false, false>(formula, &p, &mut io),
+                }
             }
             #[cfg(target_arch = "x86_64")]
-            (Kernel::Avx512, Some(t)) => x86::avx512_by_variable(formula, t, &p, &mut io),
+            (Kernel::Avx512, Some(t)) => {
+                match reads {
+                    Reads::Gather => x86::avx512::<true, true>(formula, &p, &mut io),
+                    Reads::Loads => x86::avx512::<true, false>(formula, &p, &mut io),
+                }
+                sum_by_variable(t, io.pairs, io.dv);
+            }
             #[cfg(not(target_arch = "x86_64"))]
             _ => unreachable!("only the scalar kernel is runnable here"),
         }
@@ -875,12 +980,47 @@ mod x86 {
         }
     }
 
+    /// The entry of `base` that belongs to the packed literal at `lit`: entry
+    /// `lit >> 1`, that is, byte offset `(lit & !1) * 4`.
+    #[inline(always)]
+    unsafe fn entry(base: *const f64, lit: *const u32) -> *const f64 {
+        base.byte_add((*lit & !1) as usize * 4)
+    }
+
+    /// `base[idx[k]]` for eight lanes. `lits` points at the packed literal of
+    /// lane 0; those of the next lanes follow three apart.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx2")]
+    unsafe fn read8<const GATHER: bool>(base: *const f64, idx: __m256i, lits: *const u32) -> __m512d {
+        if GATHER {
+            _mm512_i32gather_pd::<8>(idx, base)
+        } else {
+            let lo = read4::<false>(base, _mm_setzero_si128(), lits);
+            let hi = read4::<false>(base, _mm_setzero_si128(), lits.add(12));
+            _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(lo), hi)
+        }
+    }
+
+    /// The same for four lanes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn read4<const GATHER: bool>(base: *const f64, idx: __m128i, lits: *const u32) -> __m256d {
+        if GATHER {
+            _mm256_i32gather_pd::<8>(base, idx)
+        } else {
+            // Volatile only so that the compiler keeps four loads: it may
+            // turn plain ones back into the gather this branch avoids.
+            let x = |k: usize| std::ptr::read_volatile(entry(base, lits.add(3 * k)));
+            _mm256_setr_pd(x(0), x(1), x(2), x(3))
+        }
+    }
+
     /// Eight consecutive 3-literal clauses: clauses `j..j + 8` of a `three`
     /// run of `len` clauses whose first clause is `m0` and first literal is at
     /// offset `s0`. Lane k of every vector belongs to clause m0 + j + k.
     #[inline]
     #[target_feature(enable = "avx512f,avx2")]
-    unsafe fn block8<const BY_VARIABLE: bool>(
+    unsafe fn block8<const BY_VARIABLE: bool, const GATHER: bool>(
         m0: usize,
         s0: usize,
         j: usize,
@@ -909,9 +1049,9 @@ mod x86 {
         let sb = _mm512_slli_epi64::<63>(_mm512_cvtepu32_epi64(_mm256_and_si256(b, bit)));
         let sc = _mm512_slli_epi64::<63>(_mm512_cvtepu32_epi64(_mm256_and_si256(c, bit)));
         let vp = io.v.as_ptr();
-        let va = _mm512_i32gather_pd::<8>(ia, vp);
-        let vb = _mm512_i32gather_pd::<8>(ib, vp);
-        let vc = _mm512_i32gather_pd::<8>(ic, vp);
+        let va = read8::<GATHER>(vp, ia, lp.add(0));
+        let vb = read8::<GATHER>(vp, ib, lp.add(1));
+        let vc = read8::<GATHER>(vp, ic, lp.add(2));
 
         let one = _mm512_set1_pd(1.0);
         let half = _mm512_set1_pd(0.5);
@@ -995,14 +1135,14 @@ mod x86 {
             // A skipped clause adds -0.0 twice, which leaves any dv as it is.
             let skip = skip as __mmask8;
             let dp = io.dv.as_mut_ptr();
-            let add = |i: __m256i, g: __m512d, h: __m512d| {
+            let add = |i: __m256i, lits: *const u32, g: __m512d, h: __m512d| {
                 let g = _mm512_mask_blend_pd(skip, g, nothing);
                 let h = _mm512_mask_blend_pd(skip, h, nothing);
-                _mm512_add_pd(_mm512_add_pd(_mm512_i32gather_pd::<8>(i, dp as *const f64), g), h)
+                _mm512_add_pd(_mm512_add_pd(read8::<GATHER>(dp, i, lits), g), h)
             };
-            let da = add(ia, g0, h0);
-            let db = add(ib, g1, h1);
-            let dc = add(ic, g2, h2);
+            let da = add(ia, lp.add(0), g0, h0);
+            let db = add(ib, lp.add(1), g1, h1);
+            let dc = add(ic, lp.add(2), g2, h2);
             _mm512_i32scatter_pd::<8>(dp, ia, da);
             _mm512_i32scatter_pd::<8>(dp, ib, db);
             _mm512_i32scatter_pd::<8>(dp, ic, dc);
@@ -1027,7 +1167,7 @@ mod x86 {
     /// offset `s0`. Lane k of every vector belongs to clause m0 + j + k.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn block4<const BY_VARIABLE: bool>(
+    unsafe fn block4<const BY_VARIABLE: bool, const GATHER: bool>(
         m0: usize,
         s0: usize,
         j: usize,
@@ -1057,9 +1197,9 @@ mod x86 {
         let sb = _mm256_castsi256_pd(_mm256_slli_epi64::<63>(_mm256_cvtepu32_epi64(_mm_and_si128(b, bit))));
         let sc = _mm256_castsi256_pd(_mm256_slli_epi64::<63>(_mm256_cvtepu32_epi64(_mm_and_si128(c, bit))));
         let vp = io.v.as_ptr();
-        let va = _mm256_i32gather_pd::<8>(vp, ia);
-        let vb = _mm256_i32gather_pd::<8>(vp, ib);
-        let vc = _mm256_i32gather_pd::<8>(vp, ic);
+        let va = read4::<GATHER>(vp, ia, lp.add(0));
+        let vb = read4::<GATHER>(vp, ib, lp.add(1));
+        let vc = read4::<GATHER>(vp, ic, lp.add(2));
 
         let one = _mm256_set1_pd(1.0);
         let half = _mm256_set1_pd(0.5);
@@ -1139,10 +1279,10 @@ mod x86 {
             // Twelve different variables: see `block8`. AVX2 has no scatter,
             // so the sums are written back one by one.
             let dp = io.dv.as_mut_ptr();
-            for (i, g, h) in [(ia, g0, h0), (ib, g1, h1), (ic, g2, h2)] {
+            for (at, (i, g, h)) in [(ia, g0, h0), (ib, g1, h1), (ic, g2, h2)].into_iter().enumerate() {
                 let g = _mm256_blendv_pd(g, nothing, skip_lanes);
                 let h = _mm256_blendv_pd(h, nothing, skip_lanes);
-                let d = _mm256_add_pd(_mm256_add_pd(_mm256_i32gather_pd::<8>(dp as *const f64, i), g), h);
+                let d = _mm256_add_pd(_mm256_add_pd(read4::<GATHER>(dp, i, lp.add(at)), g), h);
                 let (lo, hi) = (_mm256_castpd256_pd128(d), _mm256_extractf128_pd::<1>(d));
                 _mm_storel_pd(dp.add(_mm_extract_epi32::<0>(i) as u32 as usize), lo);
                 _mm_storeh_pd(dp.add(_mm_extract_epi32::<1>(i) as u32 as usize), lo);
@@ -1169,7 +1309,7 @@ mod x86 {
     ///
     /// Safety: see `compute_derivatives_in`; the CPU has AVX-512F and AVX2.
     #[target_feature(enable = "avx512f,avx2")]
-    pub(super) unsafe fn avx512<const BY_VARIABLE: bool>(formula: &Formula, p: &Consts, io: &mut Io) {
+    pub(super) unsafe fn avx512<const BY_VARIABLE: bool, const GATHER: bool>(formula: &Formula, p: &Consts, io: &mut Io) {
         for run in formula.runs() {
             if run.three {
                 let s0 = *io.starts.get_unchecked(run.start);
@@ -1177,7 +1317,7 @@ mod x86 {
                 while j + 8 <= run.len {
                     let m = run.start + j;
                     let free = !BY_VARIABLE && *io.free8.get_unchecked(m / 64) >> (m % 64) & 1 != 0;
-                    block8::<BY_VARIABLE>(run.start, s0, j, run.len, free, p, io);
+                    block8::<BY_VARIABLE, GATHER>(run.start, s0, j, run.len, free, p, io);
                     j += 8;
                 }
                 while j < run.len {
@@ -1196,7 +1336,7 @@ mod x86 {
     ///
     /// Safety: see `compute_derivatives_in`; the CPU has AVX2.
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn avx2<const BY_VARIABLE: bool>(formula: &Formula, p: &Consts, io: &mut Io) {
+    pub(super) unsafe fn avx2<const BY_VARIABLE: bool, const GATHER: bool>(formula: &Formula, p: &Consts, io: &mut Io) {
         for run in formula.runs() {
             if run.three {
                 let s0 = *io.starts.get_unchecked(run.start);
@@ -1204,7 +1344,7 @@ mod x86 {
                 while j + 4 <= run.len {
                     let m = run.start + j;
                     let free = !BY_VARIABLE && *io.free4.get_unchecked(m / 64) >> (m % 64) & 1 != 0;
-                    block4::<BY_VARIABLE>(run.start, s0, j, run.len, free, p, io);
+                    block4::<BY_VARIABLE, GATHER>(run.start, s0, j, run.len, free, p, io);
                     j += 4;
                 }
                 while j < run.len {
@@ -1217,18 +1357,6 @@ mod x86 {
                 }
             }
         }
-    }
-
-    #[target_feature(enable = "avx512f,avx2")]
-    pub(super) unsafe fn avx512_by_variable(formula: &Formula, t: &ByVariable, p: &Consts, io: &mut Io) {
-        avx512::<true>(formula, p, io);
-        sum_by_variable(t, io.pairs, io.dv);
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn avx2_by_variable(formula: &Formula, t: &ByVariable, p: &Consts, io: &mut Io) {
-        avx2::<true>(formula, p, io);
-        sum_by_variable(t, io.pairs, io.dv);
     }
 }
 
@@ -1295,6 +1423,14 @@ mod tests {
             let fresh = Formula::new(400, raw);
             assert_eq!(f.free_blocks().eight, fresh.free_blocks().eight, "{i} clauses added");
             assert_eq!(f.free_blocks().four, fresh.free_blocks().four, "{i} clauses added");
+        }
+    }
+
+    #[test]
+    fn the_way_of_reading_is_settled_once() {
+        // Whatever is picked, on any machine, stays picked for the process.
+        for kernel in [Kernel::Scalar, Kernel::Avx2, Kernel::Avx512] {
+            assert_eq!(Reads::best(kernel), Reads::best(kernel));
         }
     }
 

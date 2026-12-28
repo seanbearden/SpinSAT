@@ -699,7 +699,12 @@ fn main() {
             spinsat::kernel::Sums::ByClause => "by clause",
             spinsat::kernel::Sums::ByVariable => "by variable",
         };
-        eprintln!("c Kernel: {} (sums {})", kernel.name(), sums);
+        let reads = match (kernel, spinsat::kernel::Reads::best(kernel)) {
+            (spinsat::kernel::Kernel::Scalar, _) => "",
+            (_, spinsat::kernel::Reads::Gather) => ", gathers",
+            (_, spinsat::kernel::Reads::Loads) => ", plain loads",
+        };
+        eprintln!("c Kernel: {} (sums {}{})", kernel.name(), sums, reads);
         if config.fast_kernel {
             // Mirrors the conditions in `solver::run_attempt`.
             let usable = matches!(strategy, Strategy::Fixed(Method::Euler))
