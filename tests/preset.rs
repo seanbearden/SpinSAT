@@ -49,3 +49,14 @@ fn an_unknown_preset_is_an_error() {
     assert!(!o.status.success());
     assert!(all_output(&o).contains("Invalid preset"));
 }
+
+#[test]
+fn wide_preset_sets_zeta_rigidity_and_finisher_but_keeps_restarts() {
+    let o = run(&["--preset", "wide", "-t", "5"]);
+    let out = all_output(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("zeta=1e0"), "{out}");
+    assert!(!out.contains("Restarts: off"), "{out}");
+    assert!(out.contains("Finisher: PAWS"), "{out}");
+    assert!(out.contains("s SATISFIABLE"), "{out}");
+}
