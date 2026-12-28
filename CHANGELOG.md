@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.17](https://github.com/seanbearden/SpinSAT/compare/v0.5.16...v0.5.17) - 2026-12-28
+
+### Added
+
+- --preset planted for spinsat and --spinsat-delay for spinsat-hybrid
+- optional belief-propagation first stage in spinsat-hybrid
+
+### Other
+
+- prove exactly what Proposition 1's reduction gives, and a counterexample to the three-number law
+
 ## [0.5.16](https://github.com/seanbearden/SpinSAT/compare/v0.5.15...v0.5.16) - 2026-12-28
 
 ### Added
