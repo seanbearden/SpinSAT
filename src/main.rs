@@ -681,7 +681,8 @@ fn main() {
         // literals present, not by the widest clause: one 888-literal clause
         // among millions of short ones used to inflate this estimate from
         // under 1 GB to 99 GB. The kernel's buffer for sums by variable is
-        // used only below 32,768 literals (under 1 MB) and is not counted.
+        // used only below 32,768 literals (under 1 MB) and is not counted;
+        // nor are its two bits per clause that mark blocks of clauses.
         let solver_floats = if is_euler_only {
             3 * n + 7 * m // DmmState + Derivs + best_voltages
         } else {
