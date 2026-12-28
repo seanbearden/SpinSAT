@@ -19,8 +19,9 @@
 //! * the memory update reuses the `C_m` of the derivative pass, and the
 //!   count of violated clauses comes out of the same pass.
 //!
-//! There are two implementations of the step, `step_portable` and (on x86-64
-//! with AVX-512) `step_avx512`. They perform the same single-precision
+//! There are three implementations of the step: `step_portable` and, on
+//! x86-64, `step_avx2` (a block as two halves of eight clauses) and
+//! `step_avx512` (a block at once). They perform the same single-precision
 //! operations in the same order and return the same bits, so a run with
 //! `--fast-kernel` is the same on every machine. The portable one exists for
 //! that, and for testing; it is not fast.
@@ -284,7 +285,8 @@ pub struct FastEuler<'a> {
     xl: Vec<f32>,
     al: Vec<f32>,
     c: Vec<f32>,
-    avx512: bool,
+    /// Which implementation steps: `Scalar` is the portable code.
+    imp: Kernel,
 }
 
 /// `a` if it is the smaller, else `b`: what `_mm512_min_ps(a, b)` returns.
@@ -322,12 +324,13 @@ impl<'a> FastEuler<'a> {
 
     /// Take over `state` (rounded to single precision) for an attempt.
     pub fn new(lay: &'a FastLayout, state: &DmmState, params: &Params) -> FastEuler<'a> {
-        Self::with_kernel(lay, state, params, Kernel::best() == Kernel::Avx512)
+        Self::with_kernel(lay, state, params, Kernel::best())
     }
 
-    /// As `new`, choosing the implementation. `avx512` is ignored on a
-    /// machine that cannot run it.
-    pub fn with_kernel(lay: &'a FastLayout, state: &DmmState, params: &Params, avx512: bool) -> FastEuler<'a> {
+    /// As `new`, choosing the implementation: `Kernel::Scalar` is the
+    /// portable code. On a machine that cannot run `kernel`, the portable
+    /// code is used.
+    pub fn with_kernel(lay: &'a FastLayout, state: &DmmState, params: &Params, kernel: Kernel) -> FastEuler<'a> {
         let mut f = FastEuler {
             lay,
             p: Consts {
@@ -347,7 +350,7 @@ impl<'a> FastEuler<'a> {
             xl: vec![1.0; lay.mem],
             al: vec![1.0; lay.mem],
             c: vec![0.0; lay.mem],
-            avx512: avx512 && Kernel::available().contains(&Kernel::Avx512),
+            imp: if Kernel::available().contains(&kernel) { kernel } else { Kernel::Scalar },
         };
         f.load(state);
         f
@@ -355,10 +358,10 @@ impl<'a> FastEuler<'a> {
 
     /// Name of the implementation in use.
     pub fn name(&self) -> &'static str {
-        if self.avx512 {
-            "avx512"
-        } else {
-            "portable"
+        match self.imp {
+            Kernel::Avx512 => "avx512",
+            Kernel::Avx2 => "avx2",
+            Kernel::Scalar => "portable",
         }
     }
 
@@ -428,10 +431,12 @@ impl<'a> FastEuler<'a> {
     /// The arithmetic of a step: `(dt, violated clauses, largest x_l)`.
     fn raw_step(&mut self) -> (f32, usize, f32) {
         #[cfg(target_arch = "x86_64")]
-        if self.avx512 {
-            // Safety: `avx512` is set only where the CPU has AVX-512F, and the
-            // layout bounds every index (see `FastLayout::build`).
-            return unsafe { self.step_avx512() };
+        match self.imp {
+            // Safety: `imp` names only what the CPU has (see `with_kernel`),
+            // and the layout bounds every index (see `FastLayout::build`).
+            Kernel::Avx512 => return unsafe { self.step_avx512() },
+            Kernel::Avx2 => return unsafe { self.step_avx2() },
+            Kernel::Scalar => {}
         }
         self.step_portable()
     }
@@ -572,6 +577,158 @@ impl<'a> FastEuler<'a> {
         unsat += self.wide_pass();
         let (dt, peak) = self.update_portable();
         (dt, unsat, peak)
+    }
+
+    /// The step with AVX2: eight clauses at once, so a block of sixteen is
+    /// two halves. A block's clauses share no variable, so the halves add
+    /// into different entries of `dv` and the sums are those of the other
+    /// two implementations. AVX2 has no scatter: the sums are read with a
+    /// gather, added, and written back one by one. No fused multiply-add.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn step_avx2(&mut self) -> (f32, usize, f32) {
+        use std::arch::x86_64::*;
+        const HALF: usize = LANES / 2;
+        let lay = self.lay;
+        let p = self.p;
+        self.dv.fill(0.0);
+        let (half, one) = (_mm256_set1_ps(0.5), _mm256_set1_ps(1.0));
+        let zeta = _mm256_set1_ps(p.zeta);
+        let vp = self.v.as_ptr();
+        let dvp = self.dv.as_mut_ptr();
+        let mut unsat = 0usize;
+        let flipv = |x: __m256, s: __m256i| _mm256_xor_ps(x, _mm256_castsi256_ps(s));
+        let literal = |idx: __m256i, s: __m256i| _mm256_mul_ps(half, _mm256_sub_ps(one, flipv(_mm256_i32gather_ps::<4>(vp, idx), s)));
+        // dv[idx] += g, lane by lane; `at` points at the eight indices.
+        let add_into = |at: *const u32, idx: __m256i, g: __m256| {
+            let mut sums = [0.0f32; HALF];
+            _mm256_storeu_ps(sums.as_mut_ptr(), _mm256_add_ps(_mm256_i32gather_ps::<4>(dvp, idx), g));
+            for (t, &sum) in sums.iter().enumerate() {
+                *dvp.add(*at.add(t) as usize) = sum;
+            }
+        };
+        let b = &lay.b3;
+        let mut i = 0;
+        while i < lay.lanes3() {
+            let i0 = _mm256_loadu_si256(b.idx[0].as_ptr().add(i) as *const _);
+            let i1 = _mm256_loadu_si256(b.idx[1].as_ptr().add(i) as *const _);
+            let i2 = _mm256_loadu_si256(b.idx[2].as_ptr().add(i) as *const _);
+            let s0 = _mm256_loadu_si256(b.sign[0].as_ptr().add(i) as *const _);
+            let s1 = _mm256_loadu_si256(b.sign[1].as_ptr().add(i) as *const _);
+            let s2 = _mm256_loadu_si256(b.sign[2].as_ptr().add(i) as *const _);
+            let (l0, l1, l2) = (literal(i0, s0), literal(i1, s1), literal(i2, s2));
+            let (m01, m02, m12) = (_mm256_min_ps(l0, l1), _mm256_min_ps(l0, l2), _mm256_min_ps(l1, l2));
+            let c = _mm256_min_ps(m01, l2);
+            _mm256_storeu_ps(self.c.as_mut_ptr().add(i), c);
+            unsat += _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(c, half)).count_ones() as usize;
+            let xl = _mm256_loadu_ps(self.xl.as_ptr().add(i));
+            let xs = _mm256_loadu_ps(self.xs.as_ptr().add(i));
+            let fs = _mm256_mul_ps(xl, xs);
+            let cf = if p.rigidity_linear { one } else { c };
+            let h = _mm256_mul_ps(
+                _mm256_mul_ps(_mm256_mul_ps(_mm256_add_ps(one, _mm256_mul_ps(zeta, xl)), cf), _mm256_sub_ps(one, xs)),
+                c,
+            );
+            // The rigidity term goes to the first literal that attains the minimum.
+            let k0 = _mm256_cmp_ps::<_CMP_EQ_OQ>(l0, c);
+            let k1 = _mm256_andnot_ps(k0, _mm256_cmp_ps::<_CMP_EQ_OQ>(l1, c));
+            let k01 = _mm256_or_ps(k0, k1);
+            let (b0, b1, b2) = (_mm256_mul_ps(fs, m12), _mm256_mul_ps(fs, m02), _mm256_mul_ps(fs, m01));
+            let g0 = _mm256_blendv_ps(b0, _mm256_add_ps(b0, h), k0);
+            let g1 = _mm256_blendv_ps(b1, _mm256_add_ps(b1, h), k1);
+            let g2 = _mm256_blendv_ps(_mm256_add_ps(b2, h), b2, k01);
+            add_into(b.idx[0].as_ptr().add(i), i0, flipv(g0, s0));
+            add_into(b.idx[1].as_ptr().add(i), i1, flipv(g1, s1));
+            add_into(b.idx[2].as_ptr().add(i), i2, flipv(g2, s2));
+            i += HALF;
+        }
+
+        // The 6-literal blocks: the running minimum of `six_portable`.
+        let b = &lay.b6;
+        let base = lay.lanes3();
+        let mut j = 0;
+        while j < b.clause.len() {
+            let mut idx = [_mm256_setzero_si256(); 6];
+            let mut sgn = [_mm256_setzero_si256(); 6];
+            let (mut mn, mut sec, mut at) = (one, one, _mm256_setzero_si256());
+            for k in 0..6 {
+                idx[k] = _mm256_loadu_si256(b.idx[k].as_ptr().add(j) as *const _);
+                sgn[k] = _mm256_loadu_si256(b.sign[k].as_ptr().add(j) as *const _);
+                let l = literal(idx[k], sgn[k]);
+                let lt = _mm256_cmp_ps::<_CMP_LT_OQ>(l, mn);
+                sec = _mm256_blendv_ps(_mm256_min_ps(l, sec), mn, lt);
+                at = _mm256_blendv_epi8(at, _mm256_set1_epi32(k as i32), _mm256_castps_si256(lt));
+                mn = _mm256_min_ps(l, mn);
+            }
+            let c = mn;
+            _mm256_storeu_ps(self.c.as_mut_ptr().add(base + j), c);
+            unsat += _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(c, half)).count_ones() as usize;
+            let xl = _mm256_loadu_ps(self.xl.as_ptr().add(base + j));
+            let xs = _mm256_loadu_ps(self.xs.as_ptr().add(base + j));
+            let fs = _mm256_mul_ps(xl, xs);
+            let cf = if p.rigidity_linear { one } else { c };
+            let h = _mm256_mul_ps(
+                _mm256_mul_ps(_mm256_mul_ps(_mm256_add_ps(one, _mm256_mul_ps(zeta, xl)), cf), _mm256_sub_ps(one, xs)),
+                c,
+            );
+            for k in 0..6 {
+                let here = _mm256_castsi256_ps(_mm256_cmpeq_epi32(at, _mm256_set1_epi32(k as i32)));
+                let plain = _mm256_mul_ps(fs, _mm256_blendv_ps(mn, sec, here));
+                let g = _mm256_blendv_ps(plain, _mm256_add_ps(plain, h), here);
+                add_into(b.idx[k].as_ptr().add(j), idx[k], flipv(g, sgn[k]));
+            }
+            j += HALF;
+        }
+        unsat += self.wide_pass();
+
+        // The largest of eight numbers that are not NaN, whatever the order.
+        let largest = |x: __m256| {
+            let mut lanes = [0.0f32; HALF];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), x);
+            lanes.iter().fold(lanes[0], |a, &b| fmax(a, b))
+        };
+        let magnitude = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+        let mut mx = _mm256_setzero_ps();
+        let mut i = 0;
+        while i < lay.n16 {
+            mx = _mm256_max_ps(mx, _mm256_and_ps(magnitude, _mm256_loadu_ps(self.dv.as_ptr().add(i))));
+            i += HALF;
+        }
+        let a = largest(mx);
+        let dt = if a > 0.0 { fmax(fmin(p.dt_max, 1.0 / a), p.dt_min) } else { p.dt_max };
+
+        let d = _mm256_set1_ps(dt);
+        let (zero, neg) = (_mm256_setzero_ps(), _mm256_set1_ps(-1.0));
+        let (beta, eps, gam, del, cap) =
+            (_mm256_set1_ps(p.beta), _mm256_set1_ps(p.epsilon), _mm256_set1_ps(p.gamma), _mm256_set1_ps(p.delta), _mm256_set1_ps(p.max_xl));
+        let mut peak = zero;
+        let mut i = 0;
+        while i < lay.mem {
+            let c = _mm256_loadu_ps(self.c.as_ptr().add(i));
+            let xl = _mm256_loadu_ps(self.xl.as_ptr().add(i));
+            let xs = _mm256_loadu_ps(self.xs.as_ptr().add(i));
+            let al = _mm256_loadu_ps(self.al.as_ptr().add(i));
+            let nxl = _mm256_min_ps(cap, _mm256_max_ps(one, _mm256_add_ps(xl, _mm256_mul_ps(_mm256_mul_ps(al, _mm256_sub_ps(c, del)), d))));
+            let nxs = _mm256_min_ps(
+                one,
+                _mm256_max_ps(
+                    zero,
+                    _mm256_add_ps(xs, _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(beta, _mm256_add_ps(xs, eps)), _mm256_sub_ps(c, gam)), d)),
+                ),
+            );
+            _mm256_storeu_ps(self.xl.as_mut_ptr().add(i), nxl);
+            _mm256_storeu_ps(self.xs.as_mut_ptr().add(i), nxs);
+            peak = _mm256_max_ps(peak, nxl);
+            i += HALF;
+        }
+        let mut i = 0;
+        while i < lay.n16 {
+            let v = _mm256_loadu_ps(self.v.as_ptr().add(i));
+            let dv = _mm256_loadu_ps(self.dv.as_ptr().add(i));
+            _mm256_storeu_ps(self.v.as_mut_ptr().add(i), _mm256_min_ps(one, _mm256_max_ps(neg, _mm256_add_ps(v, _mm256_mul_ps(dv, d)))));
+            i += HALF;
+        }
+        (dt, unsat, largest(peak))
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -822,7 +979,7 @@ mod tests {
             *x = 1.0 + 0.7 * i as f64;
         }
         let lay = FastLayout::build(&f).unwrap();
-        let fast = FastEuler::with_kernel(&lay, &state, &p, false);
+        let fast = FastEuler::with_kernel(&lay, &state, &p, Kernel::Scalar);
         let mut back = state.clone();
         back.v.fill(9.0);
         back.x_s.fill(9.0);

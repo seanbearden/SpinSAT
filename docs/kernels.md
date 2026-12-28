@@ -76,13 +76,14 @@ A deliberate change of rounding in any kernel (a fused multiply-add, a
 regrouped product, `g + h` added before the running sum) fails these tests.
 
 GitHub's runners decide which kernels CI can run. A machine without AVX-512
-tests only `scalar` and `avx2`.
+tests only `scalar` and `avx2` (and, of the fast kernel, the portable and
+AVX2 versions).
 
 ## Switches
 
 | Environment variable | Values | Effect |
 |----------------------|--------|--------|
-| `SPINSAT_KERNEL` | `scalar`, `avx2`, `avx512` | Use this kernel if the CPU supports it (otherwise the best available). |
+| `SPINSAT_KERNEL` | `scalar`, `avx2`, `avx512` | Use this kernel if the CPU supports it (otherwise the best available). With `--fast-kernel` it picks the fast kernel's version the same way (`scalar` = portable). |
 | `SPINSAT_SUMS` | `clause`, `variable` | Force the way sums are formed. |
 
 Neither changes any result. They exist for timing and for checking one kernel
@@ -177,10 +178,15 @@ unless asked for, and why `tests/fast_kernel.rs` checks that it is off.
 What it keeps:
 
 * **The same bits on every machine.** There is no fused multiply-add, and
-  the portable code (used where AVX-512 is missing) performs the same
-  operations in the same order as the AVX-512 code. A test runs both for
-  3,000 steps and compares every bit. The portable code is slower than the
-  default kernel, so the switch is only worth setting on an AVX-512 machine.
+  the three versions of the step perform the same operations in the same
+  order: AVX-512 (a block of sixteen clauses at once), AVX2 (a block as two
+  halves of eight, which is safe because a block's clauses share no
+  variable; AVX2 has no scatter instruction, so the sums are written back
+  one by one) and portable code for everything else. A test runs the
+  portable code against each of the other two for 3,000 steps and compares
+  every bit; five errors planted in the AVX2 code were each caught by it.
+  The portable code is slower than the default kernel, so the switch is
+  only worth setting on a machine with AVX2 or AVX-512.
 * **The equations.** One step agrees with the default kernel to single
   precision (tested to a relative 1e-4 on five formulas, three parameter
   sets, seven states each). The `alpha_m` clock, restarts, the finisher and
@@ -207,7 +213,9 @@ so start-up and preprocessing cancel; twice per file. Files that are solved
 before 120,000 steps use 2,000 and 12,000 steps instead, six times. Each
 cell is the median over the runs of the four files of that size, lowest and
 highest in brackets. "Portable" is the fast kernel's code for machines
-without AVX-512, run here by setting `SPINSAT_KERNEL=avx2`.
+without AVX2 or AVX-512 (when this table was measured there was no AVX2
+version yet, and `SPINSAT_KERNEL=avx2` ran the portable code; now
+`SPINSAT_KERNEL=scalar` does).
 
 | Variables | Default kernel (avx512) | Fast kernel (avx512) | Fast kernel (portable) | Gain of the fast kernel, per file |
 |-----------|-------------------------|----------------------|------------------------|-----------------------------------|
@@ -225,7 +233,39 @@ it does not move a median.
 
 The portable code reaches 0.27 times the default AVX-512 kernel's speed
 (0.25 to 0.31), about what the default `scalar` kernel reaches. So without
-AVX-512 the switch costs speed and should be left off.
+AVX2 or AVX-512 the switch costs speed and should be left off.
+
+#### With AVX2 only
+
+Most desktop and laptop CPUs have AVX2 and no AVX-512. Measured on the same
+machine by setting `SPINSAT_KERNEL=avx2`, which picks the AVX2 version of
+both kernels; same method, 2026-12-28, the whole measurement done twice
+(`tools/fast-kernel/speed_avx2_run1.jsonl` and `_run2.jsonl`). Steps per CPU
+second, median over the four files of a size and both measurements:
+
+| Variables | Default kernel (avx2) | Fast kernel (avx2) | Gain, per file | Fast kernel (avx512) | Fast kernel (portable) |
+|-----------|-----------------------|--------------------|----------------|----------------------|------------------------|
+| 500 | 68,956 | 155,112 | 2.3x (1.9 to 2.6) | 169,662 | 26,982 |
+| 750 | 45,838 | 123,902 | 2.7x (2.6 to 2.8) | 133,354 | 19,416 |
+| 1,000 | 33,984 | 92,048 | 2.7x (2.6 to 2.7) | 97,302 | 14,388 |
+| 1,500 | 22,624 | 63,460 | 2.8x (2.7 to 3.0) | 67,794 | 9,581 |
+| 2,000 | 16,793 | 49,067 | 2.9x (2.6 to 5.9) | 51,104 | 7,183 |
+
+Over the 20 files the AVX2 fast kernel takes 2.7 times as many steps per
+second as the default AVX2 kernel (median; 2.72 in the first measurement,
+2.73 in the second). It reaches 0.94 of the AVX-512 fast kernel and 1.8
+times the default AVX-512 kernel: the default kernel computes in 64-bit
+numbers, four to a 256-bit register, and the fast one in 32-bit numbers,
+eight to a register, with the blocks and the fused update on top.
+
+Two cautions. The machine was noisier that day than for the table above:
+half the runs lie within 1.1% of their file's median, but one in ten is more
+than 15% off, and a few differences of two short runs came out absurd (the
+5.9 is one such file). The medians agree between the two measurements; the
+ranges should not be leaned on. And this is an Intel CPU that also has
+AVX-512: the AVX2 code leans on the gather instruction, which is slower on
+some AMD CPUs (Zen 2 and Zen 3). It was not run on an AMD machine or on a
+CPU without AVX-512.
 
 The default kernel's speeds here are not the ones in the table further up
 (49,884 against 47,767 at 1,000 variables): that table divides by the whole

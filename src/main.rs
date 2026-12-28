@@ -710,7 +710,11 @@ fn main() {
                     let (blocked, single) = lay.counts();
                     eprintln!(
                         "c Fast kernel: on, 32-bit, {} ({} clauses in blocks of 16, {:.0}% of lanes used, {} one at a time). Step counts differ from the default kernel",
-                        if kernel == spinsat::kernel::Kernel::Avx512 { "AVX-512" } else { "portable code (slow without AVX-512)" },
+                        match kernel {
+                            spinsat::kernel::Kernel::Avx512 => "AVX-512",
+                            spinsat::kernel::Kernel::Avx2 => "AVX2",
+                            spinsat::kernel::Kernel::Scalar => "portable code (slow without AVX2 or AVX-512)",
+                        },
                         blocked,
                         100.0 * lay.fill(),
                         single
