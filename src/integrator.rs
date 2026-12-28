@@ -64,7 +64,7 @@ impl Method {
 /// Compute adaptive time step from voltage derivatives.
 #[inline]
 fn adaptive_dt(dv: &[f64], params: &Params) -> f64 {
-    let max_dv = dv.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+    let max_dv = crate::kernel::max_abs(crate::kernel::Kernel::best(), dv);
     if max_dv > 0.0 {
         (params.dt_max.min(1.0 / max_dv)).max(params.dt_min)
     } else {
@@ -468,18 +468,7 @@ pub fn euler_step(
         dt
     };
 
-    let m = formula.num_clauses();
-    let n = formula.num_vars;
-
-    for i in 0..m {
-        state.x_l[i] = (state.x_l[i] + derivs.dx_l[i] * actual_dt).clamp(1.0, state.max_xl);
-    }
-    for i in 0..m {
-        state.x_s[i] = (state.x_s[i] + derivs.dx_s[i] * actual_dt).clamp(0.0, 1.0);
-    }
-    for i in 0..n {
-        state.v[i] = (state.v[i] + derivs.dv[i] * actual_dt).clamp(-1.0, 1.0);
-    }
+    crate::kernel::euler_update(crate::kernel::Kernel::best(), state, derivs, actual_dt);
 
     post_step(state, params, actual_dt);
     actual_dt
@@ -627,17 +616,7 @@ fn euler_step_with_engine(
         dt
     };
 
-    let m = formula.num_clauses();
-    let n = formula.num_vars;
-    for i in 0..m {
-        state.x_l[i] = (state.x_l[i] + derivs.dx_l[i] * actual_dt).clamp(1.0, state.max_xl);
-    }
-    for i in 0..m {
-        state.x_s[i] = (state.x_s[i] + derivs.dx_s[i] * actual_dt).clamp(0.0, 1.0);
-    }
-    for i in 0..n {
-        state.v[i] = (state.v[i] + derivs.dv[i] * actual_dt).clamp(-1.0, 1.0);
-    }
+    crate::kernel::euler_update(crate::kernel::Kernel::best(), state, derivs, actual_dt);
     post_step(state, params, actual_dt);
     actual_dt
 }

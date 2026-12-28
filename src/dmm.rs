@@ -342,6 +342,10 @@ pub struct Derivatives {
     pub dx_s: Vec<f64>,
     pub dx_l: Vec<f64>,
     pub c_m: Vec<f64>,
+    /// Work space of the derivative kernel: each literal's two voltage terms
+    /// when it sums variable by variable (`kernel::Sums::ByVariable`). Sized on
+    /// first use; holds no result.
+    pub(crate) pairs: Vec<f64>,
 }
 
 impl Derivatives {
@@ -351,100 +355,35 @@ impl Derivatives {
             dx_s: vec![0.0; num_clauses],
             dx_l: vec![0.0; num_clauses],
             c_m: vec![0.0; num_clauses],
+            pairs: Vec::new(),
         }
     }
 }
 
 /// Compute all derivatives for the DMM system (Eqs. 2-6).
 /// Uses per-clause alpha_m instead of global alpha for long-term memory.
-/// Single-pass implementation: computes C_m, memory derivatives, and voltage
-/// derivatives together to avoid redundant L-value computation.
+///
+/// For each clause m, with L_i = ½(1 - q_i v_i) over its literals:
+/// C_m = min L (first literal on ties), dx_s = β(x_s + ε)(C_m - γ),
+/// dx_l = α_m(C_m - δ); each literal's voltage gets x_l x_s q_i · (min of the
+/// other L's), and the minimum literal also gets the rigidity term
+/// (1 + ζ x_l)(1 - x_s) · ½(q - v), times C_m unless `rigidity_linear`.
+///
+/// The work is done in `crate::kernel`, which has SIMD versions that return
+/// the same bits as the plain loop.
 pub fn compute_derivatives(
     formula: &Formula,
     state: &DmmState,
     params: &Params,
     derivs: &mut Derivatives,
 ) {
-    let num_clauses = formula.num_clauses();
-
-    // Zero voltage derivatives
-    for d in derivs.dv.iter_mut() {
-        *d = 0.0;
-    }
-
-    for m in 0..num_clauses {
-        let clause = formula.clause(m);
-        let k = clause.len();
-
-        // Compute L values: L_i = ½(1 - q_i · v_i)
-        // Stack array for common case (k <= 64), heap fallback for wider clauses
-        const STACK_MAX: usize = 64;
-        let mut l_stack: [f64; STACK_MAX] = [0.0; STACK_MAX];
-        let mut l_heap: Vec<f64>;
-        let l_vals: &mut [f64] = if k <= STACK_MAX {
-            &mut l_stack[..k]
-        } else {
-            l_heap = vec![0.0; k];
-            &mut l_heap
-        };
-        for (i, &(var_idx, polarity)) in clause.iter().enumerate() {
-            l_vals[i] = 0.5 * (1.0 - polarity * state.v[var_idx]);
-        }
-
-        // Find minimum and second minimum in one pass. Both start at 1, the largest
-        // value of L: a missing literal (unit or empty clause) counts as false.
-        let mut min_val = 1.0;
-        let mut min_idx = 0;
-        let mut second_min_val = 1.0;
-        for i in 0..k {
-            if l_vals[i] < min_val {
-                second_min_val = min_val;
-                min_val = l_vals[i];
-                min_idx = i;
-            } else if l_vals[i] < second_min_val {
-                second_min_val = l_vals[i];
-            }
-        }
-
-        let c_m = min_val;
-        derivs.c_m[m] = c_m;
-
-        // Memory derivatives
-        derivs.dx_s[m] = params.beta * (state.x_s[m] + params.epsilon) * (c_m - params.gamma);
-        derivs.dx_l[m] = state.alpha_m[m] * (c_m - params.delta);
-
-        // Activity-based clause skipping: when C_m and x_s are both below threshold,
-        // the clause's voltage contributions are negligible (gradient scales as xl*xs,
-        // rigidity scales as c_m). Skip to save work.
-        let skip_threshold = params.activity_threshold;
-        if skip_threshold > 0.0 && c_m < skip_threshold && state.x_s[m] < skip_threshold {
-            continue;
-        }
-        if k == 0 {
-            continue; // no variables to push
-        }
-
-        // Voltage derivatives — fused gradient + rigidity
-        let xl = state.x_l[m];
-        let xs = state.x_s[m];
-        let fs = xl * xs;
-
-        // Gradient term: for literal i, min_others = min_val if i != min_idx, else second_min_val
-        for (i, &(var_idx, polarity)) in clause.iter().enumerate() {
-            let min_others = if i == min_idx {
-                second_min_val
-            } else {
-                min_val
-            };
-            derivs.dv[var_idx] += fs * polarity * min_others;
-        }
-
-        // Rigidity term: only for the min literal
-        let (var_idx, polarity) = clause[min_idx];
-        let r_nm = 0.5 * (polarity - state.v[var_idx]);
-        let c_factor = if params.rigidity_linear { 1.0 } else { c_m };
-        derivs.dv[var_idx] += (1.0 + params.zeta * xl) * c_factor * (1.0 - xs) * r_nm;
-    }
+    crate::kernel::compute_derivatives_with(
+        crate::kernel::Kernel::best(),
+        formula,
+        state,
+        params,
+        derivs,
+    );
 }
 
 /// Check if all clauses are satisfied (C_m < 0.5 for all m).

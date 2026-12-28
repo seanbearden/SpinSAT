@@ -3,6 +3,7 @@ pub mod dmm;
 pub mod finisher;
 pub mod formula;
 pub mod integrator;
+pub mod kernel;
 pub mod parser;
 pub mod preprocess;
 pub mod route;
