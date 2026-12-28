@@ -12,6 +12,7 @@ import SpinSATProofs.Core
 import SpinSATProofs.WCore
 import SpinSATProofs.Pure
 import SpinSATProofs.Floor
+import SpinSATProofs.Reduction
 
 #print axioms SpinSAT.Cm_mem_Icc
 #print axioms SpinSAT.stop_sound
@@ -58,3 +59,13 @@ import SpinSATProofs.Floor
 #print axioms SpinSAT.Fp_satisfiable
 #print axioms SpinSAT.floor_trap
 #print axioms SpinSAT.PA_nonempty
+#print axioms SpinSAT.reduce_step
+#print axioms SpinSAT.reduce_iterate
+#print axioms SpinSAT.same_inv_same_run
+#print axioms SpinSAT.inv_qmap
+#print axioms SpinSAT.inv_lmap
+#print axioms SpinSAT.inv_eq_orbit
+#print axioms SpinSAT.qmap_same_run
+#print axioms SpinSAT.inv_injective_defaults
+#print axioms SpinSAT.field_gap
+#print axioms SpinSAT.three_numbers_not_enough
