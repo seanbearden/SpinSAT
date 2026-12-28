@@ -722,8 +722,7 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
         if let Some(assignment) = attempt.solution {
             #[cfg(feature = "trace")]
             if let Some(t) = tracer.take() {
-                let _ = t.finish();
-                eprintln!("c Trace: file written");
+                eprintln!("{}", t.finish_message());
             }
             eprintln!(
                 "c Solved after {} restarts using {:?} (elapsed: {:.1}s)",
@@ -1037,8 +1036,7 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
     // Finalize trace file
     #[cfg(feature = "trace")]
     if let Some(t) = tracer.take() {
-        let _ = t.finish();
-        eprintln!("c Trace: file written");
+        eprintln!("{}", t.finish_message());
     }
 
     // Emit diagnostics before exit
@@ -1904,5 +1902,29 @@ mod tests {
             "dv[1] = {:e}",
             dense.dv[1]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "trace")]
+    fn trace_file_is_complete_whether_solved_or_not() {
+        use crate::trace::{TraceConfig, TraceMode};
+        // The second formula has no solution, so the attempt runs into the time limit.
+        let unsolvable = Formula::new(1, vec![vec![1], vec![-1]]);
+        for (mut formula, solvable) in [(easy_formula(), true), (unsolvable, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("trace.bin");
+            let config = SolverConfig {
+                timeout_secs: if solvable { 10.0 } else { 0.05 },
+                trace_config: Some(TraceConfig {
+                    mode: TraceMode::Full,
+                    output_path: path.to_str().unwrap().to_string(),
+                    trace_memory: false,
+                }),
+                ..SolverConfig::default()
+            };
+            let result = solve(&mut formula, &Params::default(), &config);
+            assert_eq!(matches!(result, SolveResult::Sat(_)), solvable);
+            assert!(std::fs::metadata(&path).unwrap().len() > 15);
+        }
     }
 }

@@ -20,9 +20,9 @@ import numpy as np
 # Header format: SPTR(4) + version(1) + mode(1) + num_vars(4) + num_clauses(4) + flags(1) = 15
 HEADER_SIZE = 15
 MAGIC = b"SPTR"
+# What follows the header is described in src/trace.rs
 FLIP_RECORD_SIZE = 13  # f64 + u32 + u8
-RESTART_MARKER_VAR = 0xFFFFFFFF
-RESTART_MARKER_VAL = 0xFF
+KIND_FLIP, KIND_SNAPSHOT, KIND_RESTART, KIND_MEMORY = range(4)
 
 
 def read_header(f):
@@ -57,54 +57,100 @@ def read_header(f):
     }
 
 
-def read_full_trace(f, header):
-    """Read flip events from a full-mode trace file."""
-    events = []
-    restarts = []
+def unpack_assignment(packed, num_vars):
+    bits = np.unpackbits(np.frombuffer(packed, dtype=np.uint8), bitorder="little")
+    return bits[:num_vars]
+
+
+def read_records(f, header):
+    """Yield (kind, attempt's own time, payload) for every record in the file.
+
+    A restart's time is where the old attempt ended and its payload where the new
+    one starts; version 1 files do not say, so both are None there.
+    """
     data = f.read()
-
+    packed_bytes = (header["num_vars"] + 7) // 8
+    memory_bytes = 16 * header["num_clauses"]
     offset = 0
-    while offset + FLIP_RECORD_SIZE <= len(data):
-        t = struct.unpack_from("<d", data, offset)[0]
-        var = struct.unpack_from("<I", data, offset + 8)[0]
-        val = data[offset + 12]
-        offset += FLIP_RECORD_SIZE
 
-        if var == RESTART_MARKER_VAR and val == RESTART_MARKER_VAL:
-            restarts.append(t if not np.isnan(t) else (events[-1][0] if events else 0.0))
+    if header["version"] == 1:
+        if header["trace_memory"]:
+            raise ValueError(
+                "version 1 traces with --trace-memory cannot be read: their records "
+                "carry no type. Record the trace again."
+            )
+        full = header["mode"] == "full"
+        size = FLIP_RECORD_SIZE if full else 8 + packed_bytes
+        while offset < len(data):
+            marker = data[offset + 8 : offset + FLIP_RECORD_SIZE] == b"\xff" * 5
+            if marker and np.isnan(struct.unpack_from("<d", data, offset)[0]):
+                offset += FLIP_RECORD_SIZE
+                yield KIND_RESTART, None, None
+                continue
+            if offset + size > len(data):
+                return
+            t = struct.unpack_from("<d", data, offset)[0]
+            if full:
+                yield KIND_FLIP, t, struct.unpack_from("<IB", data, offset + 8)
+            else:
+                yield KIND_SNAPSHOT, t, data[offset + 8 : offset + size]
+            offset += size
+        return
+
+    if header["version"] != 2:
+        raise ValueError(f"Unknown trace version {header['version']}")
+    sizes = {
+        KIND_FLIP: FLIP_RECORD_SIZE,
+        KIND_SNAPSHOT: 8 + packed_bytes,
+        KIND_RESTART: 16,
+        KIND_MEMORY: 8 + memory_bytes,
+    }
+    while offset < len(data):
+        kind = data[offset]
+        if kind not in sizes:
+            raise ValueError(f"Unknown record type {kind} at byte {offset} after the header")
+        offset += 1
+        end = offset + sizes[kind]
+        if end > len(data):  # the solver was killed in mid-record
+            return
+        t = struct.unpack_from("<d", data, offset)[0]
+        if kind == KIND_FLIP:
+            payload = struct.unpack_from("<IB", data, offset + 8)
+        elif kind == KIND_RESTART:
+            payload = struct.unpack_from("<d", data, offset + 8)[0]
         else:
-            events.append((t, var, val))
-
-    if not events:
-        return None, restarts
-
-    arr = np.array(events, dtype=[("time", "f8"), ("var", "u4"), ("val", "u1")])
-    return arr, restarts
+            payload = data[offset + 8 : end]
+        yield kind, t, payload
+        offset = end
 
 
-def read_snapshot_trace(f, header):
-    """Read snapshots from a snapshot-mode trace file."""
-    num_vars = header["num_vars"]
-    packed_bytes = (num_vars + 7) // 8
-    record_size = 8 + packed_bytes  # f64 time + packed bools
+def read_trace(f, header):
+    """Read a trace; return (flips or snapshots, restart times, memory snapshots).
 
-    data = f.read()
-    snapshots = []
+    Each attempt counts time from its own start. Here they follow one another, so
+    that a later attempt is not drawn over an earlier one.
+    """
+    items, restarts, memory = [], [], []
+    shift = latest = 0.0
+    for kind, t, payload in read_records(f, header):
+        if kind == KIND_RESTART:
+            ended = latest if t is None else shift + t
+            restarts.append(ended)
+            shift = ended - (payload or 0.0)
+            continue
+        latest = shift + t
+        if kind == KIND_FLIP:
+            items.append((latest, *payload))
+        elif kind == KIND_SNAPSHOT:
+            items.append((latest, unpack_assignment(payload, header["num_vars"])))
+        else:
+            x_s, x_l = np.frombuffer(payload, dtype="<f8").reshape(2, -1)
+            memory.append((latest, x_s, x_l))
 
-    offset = 0
-    while offset + record_size <= len(data):
-        t = struct.unpack_from("<d", data, offset)[0]
-        packed = data[offset + 8 : offset + 8 + packed_bytes]
-        offset += record_size
-
-        assignment = np.zeros(num_vars, dtype=np.uint8)
-        for i in range(num_vars):
-            if packed[i // 8] & (1 << (i % 8)):
-                assignment[i] = 1
-
-        snapshots.append((t, assignment))
-
-    return snapshots
+    if header["mode"] == "full":
+        dtype = [("time", "f8"), ("var", "u4"), ("val", "u1")]
+        items = np.array(items, dtype=dtype) if items else None
+    return items, restarts, memory
 
 
 def print_summary(header, events, restarts):
@@ -114,10 +160,10 @@ def print_summary(header, events, restarts):
     print(f"  Variables: {header['num_vars']}")
     print(f"  Clauses: {header['num_clauses']}")
     print(f"  Memory traced: {header['trace_memory']}")
+    print(f"  Restarts: {len(restarts)}")
 
     if header["mode"] == "full" and events is not None:
         print(f"  Total flip events: {len(events):,}")
-        print(f"  Restarts: {len(restarts)}")
         print(f"  Time range: [{events['time'].min():.2f}, {events['time'].max():.2f}]")
 
         # Per-variable flip counts
@@ -299,9 +345,12 @@ def main():
 
     with open(args.trace_file, "rb") as f:
         header = read_header(f)
+        items, restarts, memory = read_trace(f, header)
+        if memory:
+            print(f"Memory snapshots: {len(memory)}, largest x_l {max(m[2].max() for m in memory):.4g}")
 
         if header["mode"] == "full":
-            events, restarts = read_full_trace(f, header)
+            events = items
             if events is None:
                 print("No flip events found in trace.")
                 return
@@ -310,8 +359,8 @@ def main():
                 plot_full_trace(header, events, restarts, args.output_dir)
 
         elif header["mode"] == "snapshot":
-            snapshots = read_snapshot_trace(f, header)
-            print_summary(header, None, [])
+            snapshots = items
+            print_summary(header, None, restarts)
             print(f"  Snapshots: {len(snapshots)}")
             if not args.summary and snapshots:
                 plot_snapshot_trace(header, snapshots, args.output_dir)

@@ -323,7 +323,7 @@ python3 scripts/benchmark_suite.py --cloud --instances benchmarks/sat2017/*qhid*
 python3 scripts/benchmark_suite.py --cloud-cleanup
 
 # Recover results from a VM that lost SSH
-python3 scripts/benchmark_suite.py --cloud-recover spinsat-bench-20260322-162629
+python3 scripts/benchmark_suite.py --cloud-recover spinsat-bench-20260322-162629 --timeout 5000
 ```
 
 ### Auto-Detection (`--record` flag)

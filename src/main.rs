@@ -489,6 +489,11 @@ fn main() {
     );
 
     // Configure solver
+    #[cfg(feature = "trace")]
+    if trace_mode.is_some() && do_preprocess {
+        eprintln!("c Trace: variables are numbered as in the simplified formula; use --no-preprocess to keep the file's numbers");
+    }
+
     let mut config = SolverConfig {
         timeout_secs: timeout,
         initial_seed: seed,

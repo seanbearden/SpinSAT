@@ -288,7 +288,7 @@
             <div id="tab-overview" class="tab-content active">
                 <div class="grid">
                     <div class="card">
-                        <h2>PAR-2 by Run</h2>
+                        <h2>PAR-2 per puzzle, by run</h2>
                         <canvas id="chart-par2"></canvas>
                     </div>
                     <div class="card">
@@ -356,8 +356,8 @@
     SUM(CASE WHEN r.status = 'SATISFIABLE' THEN 1 ELSE 0 END) as solved,
     ROUND(AVG(CASE WHEN r.status = 'SATISFIABLE' THEN r.time_s END), 3) as avg_time,
     ru.timeout_s,
-    ROUND(SUM(CASE WHEN r.status = 'SATISFIABLE' THEN r.time_s
-        ELSE 2.0 * ru.timeout_s END), 1) as "PAR-2"
+    ROUND(AVG(CASE WHEN r.status = 'SATISFIABLE' THEN r.time_s
+        ELSE 2.0 * ru.timeout_s END), 1) as "PAR-2 per puzzle"
 FROM results r
 JOIN runs ru USING(run_id)
 GROUP BY ru.run_id
@@ -594,8 +594,8 @@ ORDER BY ru.timestamp;</textarea>
                     SUM(CASE WHEN r.status = 'TIMEOUT' THEN 1 ELSE 0 END) as Timeouts,
                     ROUND(AVG(CASE WHEN r.status = 'SATISFIABLE' THEN r.time_s END), 3) as "Avg Time",
                     ru.timeout_s as Timeout,
-                    ROUND(SUM(CASE WHEN r.status = 'SATISFIABLE' THEN r.time_s
-                        ELSE 2.0 * ru.timeout_s END), 1) as "PAR-2",
+                    ROUND(AVG(CASE WHEN r.status = 'SATISFIABLE' THEN r.time_s
+                        ELSE 2.0 * ru.timeout_s END), 1) as "PAR-2 per puzzle",
                     substr(ru.timestamp, 1, 10) as Date
                 FROM results r
                 JOIN runs ru USING(run_id)
@@ -703,7 +703,7 @@ ORDER BY ru.timestamp;</textarea>
                 SELECT
                     ru.solver_version || ' ' || COALESCE(${hasNewCols ? 'ru.tag_instance_set' : 'NULL'}, ru.tag, '') ||
                     ' (PAR-2 @ ' || ru.timeout_s || 's)' as label,
-                    SUM(CASE WHEN r.status = 'SATISFIABLE' THEN r.time_s ELSE 2.0 * ru.timeout_s END) as par2
+                    AVG(CASE WHEN r.status = 'SATISFIABLE' THEN r.time_s ELSE 2.0 * ru.timeout_s END) as par2
                 FROM results r
                 JOIN runs ru USING(run_id)
                 GROUP BY ru.run_id
@@ -716,7 +716,7 @@ ORDER BY ru.timestamp;</textarea>
                 data: {
                     labels: data.values.map(r => r[0]),
                     datasets: [{
-                        label: 'PAR-2',
+                        label: 'PAR-2 per puzzle',
                         data: data.values.map(r => r[1]),
                         backgroundColor: '#58a6ff88',
                         borderColor: '#58a6ff',
@@ -790,8 +790,8 @@ ORDER BY ru.timestamp;</textarea>
                     ROUND(AVG(CASE WHEN r.status = 'SATISFIABLE' THEN r.time_s END), 4) as "Avg",
                     ROUND(MAX(CASE WHEN r.status = 'SATISFIABLE' THEN r.time_s END), 4) as "Max",
                     ru.timeout_s as "T/O",
-                    ROUND(SUM(CASE WHEN r.status = 'SATISFIABLE' THEN r.time_s
-                        ELSE 2.0 * ru.timeout_s END), 1) as "PAR-2"
+                    ROUND(AVG(CASE WHEN r.status = 'SATISFIABLE' THEN r.time_s
+                        ELSE 2.0 * ru.timeout_s END), 1) as "PAR-2 per puzzle"
                 FROM results r
                 JOIN runs ru USING(run_id)
                 GROUP BY ru.run_id

@@ -22,6 +22,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from benchmark_suite import update_competition_best
+
 PROJECT_ROOT = Path(__file__).parent.parent
 DEFAULT_DB = PROJECT_ROOT / "benchmarks.db"
 
@@ -266,51 +268,28 @@ def populate_competition_best(cursor, dry_run=False):
                )"""
         )
 
-    # Only include instances that appear in our benchmark results
-    query = """
-        SELECT cr.instance_hash, cr.solver, cr.time_s, cr.competition
-        FROM competition_results cr
-        WHERE cr.status = 'SAT'
-          AND cr.instance_hash IN (SELECT DISTINCT instance_hash FROM results)
-        ORDER BY cr.instance_hash, cr.time_s ASC
-    """
-
     if dry_run:
         cursor.execute(
             """SELECT COUNT(DISTINCT cr.instance_hash)
                FROM competition_results cr
-               WHERE cr.status = 'SAT'
+               WHERE cr.status IN ('SAT', 'SATISFIABLE')
+                 AND cr.time_s IS NOT NULL
                  AND cr.instance_hash IN (SELECT DISTINCT instance_hash FROM results)"""
         )
         count = cursor.fetchone()[0]
         print(f"  [DRY RUN] Would populate competition_best for {count} instances")
         return count
 
-    cursor.execute(query)
-    rows = cursor.fetchall()
-
-    # Keep best (minimum time) per instance
-    best = {}
-    for instance_hash, solver, time_s, competition in rows:
-        if instance_hash not in best or (time_s is not None and time_s < best[instance_hash][1]):
-            best[instance_hash] = (solver, time_s, competition)
-
-    # Clear and repopulate
-    cursor.execute("DELETE FROM competition_best")
-    for instance_hash, (solver, time_s, competition) in best.items():
-        cursor.execute(
-            """INSERT INTO competition_best
-               (instance_hash, best_solver, best_time_s, competition, timeout_s)
-               VALUES (?, ?, ?, ?, ?)""",
-            (instance_hash, solver, time_s, competition, 5000),
-        )
+    # Adds and improves, never clears: after split_competition_data.py this
+    # database holds only the best times, not the results they came from.
+    updated = update_competition_best(cursor)
 
     # Add index
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_competition_best_hash ON competition_best(instance_hash)"
     )
 
-    return len(best)
+    return updated
 
 
 def migrate(db_path, dry_run=False):
