@@ -130,6 +130,9 @@ fn main() {
     let mut cli_activity_threshold: Option<f64> = None;
     let mut rigidity_linear = false;
     let mut cli_stagnation_patience: Option<u32> = None;
+    let mut maxsat_mode = false;
+    let mut maxsat_cap: Option<f64> = None;
+    let mut maxsat_leak: f64 = 0.0;
     #[cfg(feature = "trace")]
     let mut trace_mode: Option<String> = None;
     #[cfg(feature = "trace")]
@@ -289,6 +292,30 @@ fn main() {
             "--ser" => {
                 enable_ser = true;
             }
+            "--maxsat" => {
+                maxsat_mode = true;
+            }
+            "--maxsat-cap" => {
+                i += 1;
+                maxsat_cap = args
+                    .get(i)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 1.0);
+                if maxsat_cap.is_none() {
+                    eprintln!("--maxsat-cap needs a number of at least 1");
+                    process::exit(1);
+                }
+            }
+            "--maxsat-leak" => {
+                i += 1;
+                maxsat_leak = match args.get(i).and_then(|s| s.parse::<f64>().ok()) {
+                    Some(v) if v.is_finite() && v >= 0.0 => v,
+                    _ => {
+                        eprintln!("--maxsat-leak needs a number of at least 0");
+                        process::exit(1);
+                    }
+                };
+            }
             "--finisher" => {
                 finisher.get_or_insert_with(Default::default);
             }
@@ -373,6 +400,9 @@ fn main() {
                 eprintln!("      --finisher-k <n>   Violated-clause limit for a handoff (default: 3; implies --finisher)");
                 eprintln!("      --finisher-budget <v> Local-search iterations per variable per handoff (default: 100; implies --finisher)");
                 eprintln!("      --sparse-engine    Use sparse matrix derivative engine (challenger)");
+                eprintln!("      --maxsat           MaxSAT mode: run to the time limit and report the assignment with the lowest cost (reads cnf and wcnf; see docs/maxsat.md)");
+                eprintln!("      --maxsat-cap <v>   MaxSAT mode: upper bound on soft clauses' long-term memory (default: none)");
+                eprintln!("      --maxsat-leak <v>  MaxSAT mode: leak rate of soft clauses' long-term memory (default: 0)");
                 eprintln!("  -V, --version          Print version");
                 eprintln!("  -h, --help             Show this help");
                 process::exit(0);
@@ -409,6 +439,24 @@ fn main() {
 
     // The time limit covers the whole run: parsing, preprocessing and solving.
     let run_start = std::time::Instant::now();
+
+    if maxsat_mode {
+        let mut params = Params::default();
+        if let Some(v) = cli_beta { params.beta = v; }
+        if let Some(v) = cli_dt_min { params.dt_min = v.min(params.dt_max); }
+        if let Some(v) = cli_gamma { params.gamma = v; }
+        if let Some(v) = cli_delta { params.delta = v; }
+        if let Some(v) = cli_epsilon { params.epsilon = v; }
+        if let Some(v) = cli_alpha_initial { params.alpha_initial = v; }
+        if let Some(v) = cli_alpha_up { params.alpha_up = v; }
+        if let Some(v) = cli_alpha_down { params.alpha_down = v; }
+        if let Some(v) = cli_alpha_interval { params.alpha_interval = v; }
+        params.rigidity_linear = rigidity_linear;
+        run_maxsat(
+            &cnf_path, params, zeta, auto_zeta, timeout, seed, maxsat_cap, maxsat_leak, run_start,
+        );
+        return;
+    }
 
     // Parse DIMACS CNF
     let raw_formula = match parser::parse_dimacs(&cnf_path) {
@@ -656,6 +704,84 @@ fn main() {
             println!("s UNKNOWN");
         }
     }
+}
+
+/// MaxSAT mode: integrate to the time limit and print the best assignment in
+/// the MaxSAT Evaluation's output format (`o` cost lines, `s` status, `v` bits).
+#[allow(clippy::too_many_arguments)]
+fn run_maxsat(
+    path: &str,
+    mut params: Params,
+    zeta: Option<f64>,
+    auto_zeta: bool,
+    timeout: f64,
+    seed: u64,
+    soft_cap: Option<f64>,
+    leak: f64,
+    run_start: std::time::Instant,
+) {
+    use spinsat::maxsat::{parse_maxsat, solve_maxsat, MaxSatConfig};
+
+    let instance = match parse_maxsat(path) {
+        Ok(instance) => instance,
+        Err(e) => {
+            eprintln!("c Error parsing {}: {}", path, e);
+            println!("s UNKNOWN");
+            process::exit(1);
+        }
+    };
+    let ratio = instance.clauses.len() as f64 / instance.num_vars.max(1) as f64;
+    if auto_zeta {
+        params = params.with_auto_zeta(ratio);
+    }
+    if let Some(z) = zeta {
+        params.zeta = z;
+    }
+    eprintln!("c SpinSAT v{} — MaxSAT mode", env!("CARGO_PKG_VERSION"));
+    eprintln!(
+        "c Instance: {} variables, {} clauses ({} hard, ratio {:.2})",
+        instance.num_vars,
+        instance.clauses.len(),
+        instance.num_hard(),
+        ratio
+    );
+    eprintln!(
+        "c Parameters: zeta={:.0e}, seed={}, soft cap={}, leak={}",
+        params.zeta,
+        seed,
+        soft_cap.map_or("none".to_string(), |c| c.to_string()),
+        leak
+    );
+
+    let config = MaxSatConfig {
+        timeout_secs: timeout,
+        time_already_used_secs: run_start.elapsed().as_secs_f64(),
+        seed,
+        soft_cap,
+        leak,
+        max_steps: None,
+        print_progress: true,
+    };
+    let result = solve_maxsat(&instance, &params, &config);
+    eprintln!(
+        "c steps: {}, time to best: {:.3}s, hard clauses false: {}",
+        result.steps, result.time_to_best, result.hard_false
+    );
+    if result.hard_false > 0 {
+        println!("s UNKNOWN");
+        return;
+    }
+    if result.soft_cost == 0 {
+        println!("s OPTIMUM FOUND");
+    } else {
+        println!("s SATISFIABLE");
+    }
+    let bits: String = result
+        .assignment
+        .iter()
+        .map(|&value| if value { '1' } else { '0' })
+        .collect();
+    println!("v {}", bits);
 }
 
 /// Print assignment in SAT competition format.
