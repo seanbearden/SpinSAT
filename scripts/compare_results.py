@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 from collections import defaultdict
 
+from benchmark_suite import par2
+
 RESULTS_DIR = Path(__file__).parent.parent / "results"
 
 
@@ -53,6 +55,7 @@ def compare_runs(results_list):
             timeouts = 0
             total = 0
             times = []
+            records = []
             timeout_s = result.get("timeout_s", 60)
 
             for inst in result.get("instances", []):
@@ -60,6 +63,7 @@ def compare_runs(results_list):
                 if "error" in r:
                     continue
                 total += 1
+                records.append(r)
                 if r.get("status") == "SATISFIABLE":
                     solved += 1
                     times.append(r["time_s"])
@@ -68,13 +72,12 @@ def compare_runs(results_list):
 
             median_t = sorted(times)[len(times) // 2] if times else 0
             max_t = max(times) if times else 0
-            total_time = sum(times)
-            par2 = total_time + timeouts * 2 * timeout_s
+            score = par2(records, timeout_s)
 
             tag = result.get("tag", "")[:11]
             run_id = result.get("run_id", "")[:19]
 
-            print(f"{run_id:<20} {tag:<12} {solver_name:<10} {solved}/{total:<5} {timeouts:<5} {median_t:<8.3f} {max_t:<8.3f} {par2:<10.2f}")
+            print(f"{run_id:<20} {tag:<12} {solver_name:<10} {solved}/{total:<5} {timeouts:<5} {median_t:<8.3f} {max_t:<8.3f} {score:<10.2f}")
 
     print()
 
@@ -146,6 +149,7 @@ def show_progress(results_list, solver="spinsat"):
         solved = 0
         total = 0
         times = []
+        records = []
         timeouts = 0
 
         for inst in result.get("instances", []):
@@ -153,6 +157,7 @@ def show_progress(results_list, solver="spinsat"):
             if "error" in r:
                 continue
             total += 1
+            records.append(r)
             if r.get("status") == "SATISFIABLE":
                 solved += 1
                 times.append(r["time_s"])
@@ -169,7 +174,7 @@ def show_progress(results_list, solver="spinsat"):
                 "median": sorted(times)[len(times) // 2] if times else 0,
                 "mean": sum(times) / len(times) if times else 0,
                 "max": max(times) if times else 0,
-                "par2": sum(times) + timeouts * 2 * result.get("timeout_s", 60),
+                "par2": par2(records, result.get("timeout_s", 60)),
             })
 
     print(f"{'Run':<20} {'Tag':<12} {'Solved':<8} {'T/O':<5} {'Median':<8} {'Mean':<8} {'PAR-2':<10}")

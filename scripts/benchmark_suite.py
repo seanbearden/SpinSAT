@@ -790,6 +790,25 @@ def record_to_db(results, solver_name, run_metadata):
     return recorded
 
 
+SOLVED = ("SATISFIABLE", "UNSATISFIABLE")
+
+
+def par2(records, timeout_s):
+    """PAR-2: solve time, or twice the limit when unsolved.
+
+    Score result records (dicts with `status`, `time_s` and maybe `verified`).
+
+    Anything but a right answer costs `2 * timeout_s`. That includes UNKNOWN: a
+    solver that gives up early must not score better than one that keeps trying.
+    """
+    return sum(
+        r["time_s"]
+        if r.get("status") in SOLVED and r.get("verified") != "WRONG"
+        else 2 * timeout_s
+        for r in records
+    )
+
+
 def print_summary(results):
     """Print summary table."""
     print("\n" + "=" * 70)
@@ -807,12 +826,14 @@ def print_summary(results):
         total_time = 0
         times = []
         total = 0
+        records = []
 
         for inst in results["instances"]:
             r = inst.get(solver_name, {})
             if "error" in r:
                 continue
             total += 1
+            records.append(r)
             if r.get("status") == "SATISFIABLE":
                 solved += 1
                 total_time += r["time_s"]
@@ -837,8 +858,7 @@ def print_summary(results):
             print(f"  Total:    {total_time:.2f}s")
 
             # PAR-2 score
-            par2 = total_time + timeouts * 2 * results["timeout_s"]
-            print(f"  PAR-2:    {par2:.2f}")
+            print(f"  PAR-2:    {par2(records, results['timeout_s']):.2f}")
         print()
 
 

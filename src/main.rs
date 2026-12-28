@@ -68,6 +68,36 @@ unsafe impl std::alloc::GlobalAlloc for ExitOnOom {
 #[global_allocator]
 static GLOBAL: ExitOnOom = ExitOnOom;
 
+/// Read the value `args[i]` of the option `args[i - 1]`. A missing, unreadable or
+/// refused value ends the program: running on with a default would answer a
+/// different question from the one asked, and nothing in the result would show it.
+fn checked<T: std::str::FromStr>(
+    args: &[String],
+    i: usize,
+    expected: &str,
+    accept: impl Fn(&T) -> bool,
+) -> T {
+    let value = args.get(i).and_then(|s| s.parse().ok()).filter(accept);
+    value.unwrap_or_else(|| {
+        let given = args.get(i).map_or("nothing".into(), |s| format!("'{s}'"));
+        eprintln!("Option {} needs {expected}, got {given}", args[i - 1]);
+        process::exit(1);
+    })
+}
+
+fn number(args: &[String], i: usize) -> f64 {
+    checked(args, i, "a finite number", |v: &f64| v.is_finite())
+}
+
+/// A time limit; `inf` means none.
+fn seconds(args: &[String], i: usize) -> f64 {
+    checked(args, i, "a number of seconds", |v: &f64| *v >= 0.0)
+}
+
+fn whole_number<T: std::str::FromStr>(args: &[String], i: usize) -> T {
+    checked(args, i, "a whole number that is not negative", |_| true)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
 
@@ -114,15 +144,15 @@ fn main() {
         match args[i].as_str() {
             "--timeout" | "-t" => {
                 i += 1;
-                timeout = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(5000.0);
+                timeout = seconds(&args, i);
             }
             "--seed" | "-s" => {
                 i += 1;
-                seed = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(42);
+                seed = whole_number(&args, i);
             }
             "--zeta" | "-z" => {
                 i += 1;
-                zeta = args.get(i).and_then(|s| s.parse().ok());
+                zeta = Some(number(&args, i));
                 auto_zeta = false;
             }
             "--method" | "-m" => {
@@ -152,7 +182,7 @@ fn main() {
             }
             "--proof" => {
                 i += 1;
-                proof_path = args.get(i).cloned();
+                proof_path = Some(checked(&args, i, "a file name", |_: &String| true));
             }
             "--detect-unsat" => {
                 detect_unsat = true;
@@ -173,7 +203,7 @@ fn main() {
             }
             "--stagnation-patience" => {
                 i += 1;
-                cli_stagnation_patience = args.get(i).and_then(|s| s.parse().ok());
+                cli_stagnation_patience = Some(whole_number(&args, i));
             }
             "--restart-mode" | "-r" => {
                 i += 1;
@@ -187,54 +217,53 @@ fn main() {
             }
             "--restart-noise" => {
                 i += 1;
-                restart_noise = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0.1);
+                restart_noise = number(&args, i);
             }
             "--xl-decay" => {
                 i += 1;
-                xl_decay = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0.3);
+                xl_decay = number(&args, i);
             }
             "--beta" => {
                 i += 1;
-                cli_beta = args.get(i).and_then(|s| s.parse().ok());
+                cli_beta = Some(number(&args, i));
             }
             "--dt-min" => {
                 i += 1;
-                cli_dt_min = args
-                    .get(i)
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|v| v.is_finite() && *v > 0.0);
+                cli_dt_min = Some(checked(&args, i, "a number above 0", |v: &f64| {
+                    v.is_finite() && *v > 0.0
+                }));
             }
             "--gamma" => {
                 i += 1;
-                cli_gamma = args.get(i).and_then(|s| s.parse().ok());
+                cli_gamma = Some(number(&args, i));
             }
             "--delta" => {
                 i += 1;
-                cli_delta = args.get(i).and_then(|s| s.parse().ok());
+                cli_delta = Some(number(&args, i));
             }
             "--epsilon" => {
                 i += 1;
-                cli_epsilon = args.get(i).and_then(|s| s.parse().ok());
+                cli_epsilon = Some(number(&args, i));
             }
             "--alpha-initial" => {
                 i += 1;
-                cli_alpha_initial = args.get(i).and_then(|s| s.parse().ok());
+                cli_alpha_initial = Some(number(&args, i));
             }
             "--alpha-up-mult" => {
                 i += 1;
-                cli_alpha_up = args.get(i).and_then(|s| s.parse().ok());
+                cli_alpha_up = Some(number(&args, i));
             }
             "--alpha-down-mult" => {
                 i += 1;
-                cli_alpha_down = args.get(i).and_then(|s| s.parse().ok());
+                cli_alpha_down = Some(number(&args, i));
             }
             "--alpha-interval" => {
                 i += 1;
-                cli_alpha_interval = args.get(i).and_then(|s| s.parse().ok());
+                cli_alpha_interval = Some(number(&args, i));
             }
             "--activity-threshold" => {
                 i += 1;
-                cli_activity_threshold = args.get(i).and_then(|s| s.parse().ok());
+                cli_activity_threshold = Some(number(&args, i));
             }
             "--ser" => {
                 enable_ser = true;
@@ -250,12 +279,13 @@ fn main() {
             #[cfg(feature = "trace")]
             "--trace-interval" => {
                 i += 1;
-                trace_interval = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1000);
+                trace_interval =
+                    checked(&args, i, "a whole number above 0", |v: &u64| *v > 0);
             }
             #[cfg(feature = "trace")]
             "--trace-output" => {
                 i += 1;
-                trace_output = args.get(i).cloned().unwrap_or_else(|| "trace.bin".into());
+                trace_output = checked(&args, i, "a file name", |_: &String| true);
             }
             #[cfg(feature = "trace")]
             "--trace-memory" => {
@@ -272,7 +302,7 @@ fn main() {
                 eprintln!("      --no-auto-zeta     Disable auto zeta selection");
                 eprintln!("      --no-preprocess    Skip CNF preprocessing");
                 eprintln!("      --cdcl-fallback    Enable CaDiCaL CDCL fallback for UNSAT detection");
-                eprintln!("      --proof <path>     Write DRAT proof to file (requires --cdcl-fallback)");
+                eprintln!("      --proof <path>     Write DRAT proof to file (requires --cdcl-fallback; turns preprocessing off)");
                 eprintln!("      --detect-unsat     Enable UNSAT signal detection with CaDiCaL handoff");
                 #[cfg(feature = "trace")]
                 {
@@ -304,6 +334,10 @@ fn main() {
                 process::exit(0);
             }
             arg if !arg.starts_with('-') => {
+                if let Some(first) = &cnf_path {
+                    eprintln!("Two input files given: {first} and {arg}");
+                    process::exit(1);
+                }
                 cnf_path = Some(arg.to_string());
             }
             _ => {
@@ -321,6 +355,13 @@ fn main() {
             process::exit(1);
         }
     };
+
+    if proof_path.is_some() && do_preprocess {
+        // Preprocessing renumbers variables and drops clauses, and its own steps are
+        // not in the proof, so the proof would not be about the input file.
+        eprintln!("c Preprocessing is off: a proof has to refute the input itself");
+        do_preprocess = false;
+    }
 
     // The time limit covers the whole run: parsing, preprocessing and solving.
     let run_start = std::time::Instant::now();
@@ -486,8 +527,10 @@ fn main() {
         Some(p) => p.max(1),
         None => spinsat::solver::default_stagnation_patience(formula.num_vars),
     };
+    // The time limit ends the run, not a number of restarts: small formulas reach
+    // the library's default of 1000 within minutes of a 5000 s limit.
+    config.max_restarts = u32::MAX;
     if no_restart {
-        config.max_restarts = u32::MAX;
         config.stagnation_patience = u32::MAX; // Never stagnate — run continuously
     }
     if config.stagnation_patience == u32::MAX {

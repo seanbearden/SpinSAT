@@ -8,7 +8,11 @@ use crate::formula::Formula;
 /// Allows unused variables, an omitted final `0`, and a SATLIB `%` footer.
 /// A clause count that differs from the header is a warning; empty clauses are kept.
 pub fn parse_dimacs<P: AsRef<Path>>(path: P) -> Result<Formula, String> {
-    let content = fs::read_to_string(path).map_err(|e| format!("Failed to read file: {}", e))?;
+    let bytes = fs::read(path).map_err(|e| format!("Failed to read file: {}", e))?;
+    // Comments may hold any bytes (old files carry Latin-1 names). Elsewhere a
+    // byte that is not UTF-8 becomes a replacement character and fails to parse.
+    let content = String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
 
     let mut num_vars = 0usize;
     let mut num_clauses = 0usize;
