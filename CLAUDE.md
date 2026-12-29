@@ -440,6 +440,8 @@ Key findings (validated by deep research):
 
 `--fast-kernel` is that switch for plain Euler: 32-bit floats, 16 clauses at once, clauses regrouped (`src/fast.rs`). It was about twice as fast as the default when written; the default has caught up since (on an Ice Lake Xeon the lead is about 1.0 to 1.4 times, and it is slower than the default without AVX2 or AVX-512) and its step counts differ from the default kernel's, so **never record a `--fast-kernel` run beside default-kernel runs without saying so**, and never use it for paper verification. `--max-steps <n>` caps a run by steps instead of seconds, for comparisons that must not depend on the machine.
 
+**Many seeds of one formula** (solve rates, scaling studies): use `--seeds 1-64` instead of a loop over `-s`. It runs eight at a time on one core (`src/batch.rs`), with the same bits as single runs, and prints a CSV line per seed. No time per seed: compare steps. A change to the Euler step, restarts or `run_attempt` must be made in `src/batch.rs` too; `tests/batch.rs` fails until it is. Details: `docs/many-seeds.md`.
+
 ## Serena MCP & Memory Management
 
 **Use Serena MCP for project memory.** Serena memories persist across sessions and capture operational knowledge that would otherwise be lost on context compaction or session death.
