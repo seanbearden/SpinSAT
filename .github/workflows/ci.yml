@@ -58,3 +58,22 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: target/nextest/ci/junit.xml
           report_type: test_results
+
+  # The NEON kernel runs only on 64-bit ARM. Standard ARM runners are free for
+  # public repositories.
+  arm:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        run: rustup update stable
+
+      - name: Run the tests on ARM
+        run: cargo test --release
+
+      - name: Time the NEON kernel (this step is for one run and will be removed)
+        run: |
+          lscpu
+          cargo build --release
+          python3 tools/neon/compare_kernels.py target/release/spinsat scalar neon 11

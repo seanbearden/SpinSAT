@@ -17,7 +17,7 @@
 
 use std::sync::OnceLock;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::exp_table::TABLE;
 use crate::kernel::Kernel;
 
@@ -65,6 +65,10 @@ impl ShortMemory {
             (Kernel::Avx2, Way::Fused) => x86::avx2_fused(self, out, from, c, n),
             #[cfg(target_arch = "x86_64")]
             (Kernel::Avx2, Way::Plain) => x86::avx2_plain(self, out, from, c, n),
+            #[cfg(target_arch = "aarch64")]
+            (Kernel::Neon, Way::Fused) => arm::neon::<true>(self, out, from, c, n),
+            #[cfg(target_arch = "aarch64")]
+            (Kernel::Neon, Way::Plain) => arm::neon::<false>(self, out, from, c, n),
             _ => 0,
         };
         for i in done..n {
@@ -77,10 +81,10 @@ impl ShortMemory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Way {
     /// Several at once, with fused multiply-adds.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
     Fused,
     /// Several at once, each product rounded before it is added.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
     Plain,
     /// One call of the linked `exp` each.
     Library,
@@ -91,11 +95,12 @@ impl Way {
         #[cfg(target_arch = "x86_64")]
         let fused = std::arch::is_x86_feature_detected!("fma");
         #[cfg(not(target_arch = "x86_64"))]
-        let fused = false;
+        let fused = kernel == Kernel::Neon;
+        let wide = kernel != Kernel::Scalar && kernel.runnable();
         match self {
             Way::Library => true,
-            Way::Plain => kernel != Kernel::Scalar && kernel.runnable(),
-            Way::Fused => kernel != Kernel::Scalar && kernel.runnable() && fused,
+            Way::Plain => wide,
+            Way::Fused => wide && fused,
         }
     }
 
@@ -103,10 +108,12 @@ impl Way {
     /// kernel by comparing 32,768 values (about 0.2 ms). The two vector ways
     /// differ in about one value in 2,000, so a few would not be enough.
     fn best(kernel: Kernel) -> Way {
+        static NEON: OnceLock<Way> = OnceLock::new();
         static AVX2: OnceLock<Way> = OnceLock::new();
         static AVX512: OnceLock<Way> = OnceLock::new();
         let cell = match kernel {
             Kernel::Scalar => return Way::Library,
+            Kernel::Neon => &NEON,
             Kernel::Avx2 => &AVX2,
             Kernel::Avx512 => &AVX512,
         };
@@ -135,37 +142,116 @@ impl Way {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-mod x86 {
-    use super::{ShortMemory, TABLE};
-    use std::arch::x86_64::*;
+/// The algorithm's constants.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod constants {
+    use super::ShortMemory;
 
     /// 128 / ln 2.
-    const INV_LN2: f64 = f64::from_bits(0x40671547652b82fe);
+    pub(super) const INV_LN2: f64 = f64::from_bits(0x40671547652b82fe);
     /// Adding 1.5 · 2^52 rounds to an integer and leaves it in the low bits.
-    const SHIFT: f64 = f64::from_bits(0x4338000000000000);
+    pub(super) const SHIFT: f64 = f64::from_bits(0x4338000000000000);
     /// -ln 2 / 128, in two parts.
-    const NEG_LN2_HI: f64 = f64::from_bits(0xbf762e42fefa0000);
-    const NEG_LN2_LO: f64 = f64::from_bits(0xbd0cf79abc9e3b3a);
+    pub(super) const NEG_LN2_HI: f64 = f64::from_bits(0xbf762e42fefa0000);
+    pub(super) const NEG_LN2_LO: f64 = f64::from_bits(0xbd0cf79abc9e3b3a);
     /// e^r - 1 - r is about r²(C2 + C3 r) + r⁴(C4 + C5 r).
-    const C2: f64 = f64::from_bits(0x3fdffffffffffdbd);
-    const C3: f64 = f64::from_bits(0x3fc555555555543c);
-    const C4: f64 = f64::from_bits(0x3fa55555cf172b91);
-    const C5: f64 = f64::from_bits(0x3f81111167a4d017);
+    pub(super) const C2: f64 = f64::from_bits(0x3fdffffffffffdbd);
+    pub(super) const C3: f64 = f64::from_bits(0x3fc555555555543c);
+    pub(super) const C4: f64 = f64::from_bits(0x3fa55555cf172b91);
+    pub(super) const C5: f64 = f64::from_bits(0x3f81111167a4d017);
     /// From here on the library's `exp` takes another path (overflow and
     /// underflow), and so do we; see `saturates`.
-    const LARGE: f64 = 512.0;
+    pub(super) const LARGE: f64 = 512.0;
     /// Close to `LARGE` and below it.
-    const CUT: f64 = 511.0;
+    pub(super) const CUT: f64 = 511.0;
 
     /// Whether exponents beyond ±`CUT` may be cut to ±`CUT`, for x_s in [0, 1].
     /// e^-511 is about 1e-222, so x falls to -ε and is clamped to 0, as it is
     /// with any smaller power; and ε·e^511 is far above 1, so x is clamped to 1,
     /// as with any larger one. This happens in steps of dt above about 34 (with
     /// β = 20), which the solver takes where nearly nothing moves.
-    fn saturates(s: &ShortMemory) -> bool {
+    pub(super) fn saturates(s: &ShortMemory) -> bool {
         (1e-100..=1.0).contains(&s.epsilon)
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use super::constants::*;
+    use super::{ShortMemory, TABLE};
+    use std::arch::aarch64::*;
+
+    /// Does whole pairs and returns how many entries are done. See `x86::avx512`.
+    ///
+    /// glibc on ARM rounds x·128/ln 2 with the instruction for it instead of
+    /// adding and subtracting `SHIFT`, and so does the fused way here. The two
+    /// can part only where that product is within its last bit of halfway
+    /// between two integers, too rare for the tests to have met.
+    ///
+    /// Safety: as `ShortMemory::run`.
+    pub(super) unsafe fn neon<const FUSED: bool>(
+        s: &ShortMemory,
+        out: *mut f64,
+        from: *const f64,
+        c: *const f64,
+        n: usize,
+    ) -> usize {
+        let all = |x: f64| vdupq_n_f64(x);
+        let both = |k: uint64x2_t| vminvq_u32(vreinterpretq_u32_u64(k)) != 0;
+        // a·b + c
+        let mul_add = |a: float64x2_t, b: float64x2_t, c: float64x2_t| {
+            if FUSED { vfmaq_f64(c, a, b) } else { vaddq_f64(vmulq_f64(a, b), c) }
+        };
+        let saturates = saturates(s);
+        let mut i = 0;
+        while i + 2 <= n {
+            let mut x = vmulq_f64(vmulq_f64(all(s.beta), vsubq_f64(vld1q_f64(c.add(i)), all(s.gamma))), all(s.dt));
+            if !both(vcaltq_f64(x, all(LARGE))) {
+                let y = vld1q_f64(from.add(i));
+                if saturates && both(vandq_u64(vcgezq_f64(y), vcleq_f64(y, all(1.0)))) {
+                    // An exponent that is not a number passes through both.
+                    x = vminq_f64(all(CUT), vmaxq_f64(all(-CUT), x));
+                } else {
+                    for k in i..i + 2 {
+                        *out.add(k) = s.one(*from.add(k), *c.add(k));
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            let (k, bits) = if FUSED {
+                let z = vmulq_f64(x, all(INV_LN2));
+                (vrndaq_f64(z), vreinterpretq_u64_s64(vcvtaq_s64_f64(z)))
+            } else {
+                let shifted = vaddq_f64(vmulq_f64(x, all(INV_LN2)), all(SHIFT));
+                (vsubq_f64(shifted, all(SHIFT)), vreinterpretq_u64_f64(shifted))
+            };
+            let r = mul_add(k, all(NEG_LN2_LO), mul_add(k, all(NEG_LN2_HI), x));
+
+            let row = |bits: u64| vld1q_u64(TABLE.as_ptr().add((bits % 128) as usize) as *const u64);
+            let (a, b) = (row(vgetq_lane_u64::<0>(bits)), row(vgetq_lane_u64::<1>(bits)));
+            let tail = vreinterpretq_f64_u64(vzip1q_u64(a, b));
+            let scale = vreinterpretq_f64_u64(vaddq_u64(vzip2q_u64(a, b), vshlq_n_u64::<45>(bits)));
+
+            let r2 = vmulq_f64(r, r);
+            let low = mul_add(mul_add(r, all(C3), all(C2)), r2, vaddq_f64(tail, r));
+            let e = mul_add(vmulq_f64(r2, r2), mul_add(r, all(C5), all(C4)), low);
+            let e = mul_add(scale, e, scale);
+
+            let y = vmulq_f64(vaddq_f64(vld1q_f64(from.add(i)), all(s.epsilon)), e);
+            let y = vsubq_f64(y, all(s.epsilon));
+            vst1q_f64(out.add(i), vminq_f64(all(1.0), vmaxq_f64(all(0.0), y)));
+            i += 2;
+        }
+        i
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::constants::*;
+    use super::{ShortMemory, TABLE};
+    use std::arch::x86_64::*;
 
     /// Does whole blocks of eight and returns how many entries are done.
     ///
@@ -439,7 +525,7 @@ mod tests {
     /// The library's algorithm for one number, written out; `fused` picks the
     /// rounding. One of the two is checked against the linked `exp` above; this
     /// holds the other to the same source, whichever library is linked.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn written_out(x: f64, fused: bool) -> f64 {
         let f = f64::from_bits;
         let mul_add = |a: f64, b: f64, c: f64| if fused { a.mul_add(b, c) } else { a * b + c };
@@ -455,7 +541,7 @@ mod tests {
         mul_add(scale, e, scale)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn both_ways_follow_the_algorithm_written_out() {
         let mut rng = Rng(5);

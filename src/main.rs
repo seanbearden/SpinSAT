@@ -703,7 +703,7 @@ fn main() {
             spinsat::kernel::Sums::ByVariable => "by variable",
         };
         let reads = match (kernel, reads) {
-            (spinsat::kernel::Kernel::Scalar, _) => "",
+            (spinsat::kernel::Kernel::Scalar | spinsat::kernel::Kernel::Neon, _) => "",
             (_, spinsat::kernel::Reads::Gather) => ", gathers",
             (_, spinsat::kernel::Reads::Loads) => ", plain loads",
         };
@@ -722,7 +722,9 @@ fn main() {
                         match kernel {
                             spinsat::kernel::Kernel::Avx512 => "AVX-512",
                             spinsat::kernel::Kernel::Avx2 => "AVX2",
-                            spinsat::kernel::Kernel::Scalar => "portable code (slow without AVX2 or AVX-512)",
+                            spinsat::kernel::Kernel::Scalar | spinsat::kernel::Kernel::Neon => {
+                                "portable code (slow without AVX2 or AVX-512)"
+                            }
                         },
                         blocked,
                         100.0 * lay.fill(),

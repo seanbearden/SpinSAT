@@ -52,6 +52,8 @@ use crate::formula::Formula;
 pub enum Kernel {
     /// Portable code, one clause at a time.
     Scalar,
+    /// 64-bit ARM (NEON): two clauses at a time.
+    Neon,
     /// x86-64 with AVX2: four 3-literal clauses at a time.
     Avx2,
     /// x86-64 with AVX-512F: eight 3-literal clauses at a time.
@@ -61,14 +63,15 @@ pub enum Kernel {
 impl Kernel {
     /// The kernels this CPU can run, slowest first.
     pub fn available() -> Vec<Kernel> {
-        [Kernel::Scalar, Kernel::Avx2, Kernel::Avx512]
+        [Kernel::Scalar, Kernel::Neon, Kernel::Avx2, Kernel::Avx512]
             .into_iter()
             .filter(|k| k.runnable())
             .collect()
     }
 
     /// The kernel the solver uses: the fastest available, unless the environment
-    /// variable `SPINSAT_KERNEL` names another (`scalar`, `avx2` or `avx512`).
+    /// variable `SPINSAT_KERNEL` names another (`scalar`, `neon`,
+    /// `avx2` or `avx512`).
     /// A name this CPU cannot run is ignored. Read once per process.
     pub fn best() -> Kernel {
         static BEST: OnceLock<Kernel> = OnceLock::new();
@@ -85,6 +88,7 @@ impl Kernel {
     pub fn from_name(name: &str) -> Option<Kernel> {
         match name.trim().to_ascii_lowercase().as_str() {
             "scalar" => Some(Kernel::Scalar),
+            "neon" => Some(Kernel::Neon),
             "avx2" => Some(Kernel::Avx2),
             "avx512" => Some(Kernel::Avx512),
             _ => None,
@@ -94,6 +98,7 @@ impl Kernel {
     pub fn name(self) -> &'static str {
         match self {
             Kernel::Scalar => "scalar",
+            Kernel::Neon => "neon",
             Kernel::Avx2 => "avx2",
             Kernel::Avx512 => "avx512",
         }
@@ -111,7 +116,10 @@ impl Kernel {
                 std::arch::is_x86_feature_detected!("avx2")
                     && std::arch::is_x86_feature_detected!("avx512f")
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            // Part of every 64-bit ARM CPU that Rust compiles for.
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => true,
+            #[allow(unreachable_patterns)]
             _ => false,
         }
     }
@@ -217,7 +225,8 @@ impl Reads {
             }
         });
         asked.unwrap_or_else(|| match kernel {
-            Kernel::Scalar => Reads::Loads,
+            // ARM's NEON has no gather.
+            Kernel::Scalar | Kernel::Neon => Reads::Loads,
             _ if !kernel.runnable() => Reads::Loads,
             Kernel::Avx2 => *AVX2.get_or_init(|| Reads::measure(kernel)),
             Kernel::Avx512 => *AVX512.get_or_init(|| Reads::measure(kernel)),
@@ -669,7 +678,7 @@ pub fn compute_derivatives_in(
 pub fn compute_derivatives_using(
     kernel: Kernel,
     sums: Sums,
-    reads: Reads,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))] reads: Reads,
     formula: &Formula,
     state: &DmmState,
     params: &Params,
@@ -750,6 +759,22 @@ pub fn compute_derivatives_using(
                 io.dv.fill(0.0);
                 clauses::<false>(formula, &p, &mut io);
             }
+            #[cfg(target_arch = "aarch64")]
+            (Kernel::Neon, None) if lean => {
+                io.dv.fill(0.0);
+                neon::lean(formula, &p, &mut io);
+            }
+            // Clause skipping and sums by variable: one clause at a time.
+            #[cfg(target_arch = "aarch64")]
+            (Kernel::Neon, None) => {
+                io.dv.fill(0.0);
+                clauses::<false>(formula, &p, &mut io);
+            }
+            #[cfg(target_arch = "aarch64")]
+            (Kernel::Neon, Some(t)) => {
+                clauses::<true>(formula, &p, &mut io);
+                sum_by_variable(t, io.pairs, io.dv);
+            }
             (Kernel::Scalar, Some(t)) => {
                 clauses::<true>(formula, &p, &mut io);
                 sum_by_variable(t, io.pairs, io.dv);
@@ -790,8 +815,8 @@ pub fn compute_derivatives_using(
                 }
                 sum_by_variable(t, io.pairs, io.dv);
             }
-            #[cfg(not(target_arch = "x86_64"))]
-            _ => unreachable!("only the scalar kernel is runnable here"),
+            #[allow(unreachable_patterns)]
+            _ => unreachable!("this kernel is not runnable here"),
         }
     }
 }
@@ -870,19 +895,22 @@ pub fn clause_constraints(kernel: Kernel, formula: &Formula, v: &[f64], c_m: &mu
     if kernel == Kernel::Scalar || formula.num_vars >= MAX_OFFSET_VARS {
         return single(c_m, 0..c_m.len());
     }
-    let gather = Reads::best(kernel) == Reads::Gather;
     let plan = formula.plan();
+    #[cfg(target_arch = "x86_64")]
+    let gather = Reads::best(kernel) == Reads::Gather;
+    #[cfg(target_arch = "aarch64")]
+    let mut threes = formula.blocks8().iter();
     let mut others = plan.padded.iter();
     for span in &plan.spans {
         match *span {
             Span::Single { start, len } => single(c_m, start..start + len),
             Span::Three { start, blocks } => {
-                let lits = &formula.packed()[formula.starts()[start]..][..24 * blocks];
                 let c = &mut c_m[start..start + 8 * blocks];
                 // Safety: three literals per entry of `c`, variables below `num_vars`
                 // (kept by `Formula`), and the CPU can run the kernel.
                 #[cfg(target_arch = "x86_64")]
                 unsafe {
+                    let lits = &formula.packed()[formula.starts()[start]..][..24 * blocks];
                     match (kernel, gather) {
                         (Kernel::Avx512, true) => x86::constraints8::<true>(lits, v, c),
                         (Kernel::Avx512, false) => x86::constraints8::<false>(lits, v, c),
@@ -890,6 +918,14 @@ pub fn clause_constraints(kernel: Kernel, formula: &Formula, v: &[f64], c_m: &mu
                         (_, false) => x86::constraints4::<false>(lits, v, c),
                     };
                 }
+                #[cfg(target_arch = "aarch64")]
+                for c in c.chunks_exact_mut(8) {
+                    let b = threes.next().expect("a block for every eight clauses");
+                    // Safety: offsets of variables below `num_vars`.
+                    unsafe { neon::constraints(b, v, c.try_into().unwrap()) };
+                }
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                let _ = c;
             }
             Span::Padded { start } => {
                 let b = others.next().expect("an entry for every padded block");
@@ -905,6 +941,12 @@ pub fn clause_constraints(kernel: Kernel, formula: &Formula, v: &[f64], c_m: &mu
                         (_, false) => x86::padded_constraints4::<false>(rows, v, c),
                     };
                 }
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    neon::padded_constraints(rows, v, c)
+                };
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                let _ = (rows, c);
             }
         }
     }
@@ -996,7 +1038,9 @@ struct Io<'a> {
     /// Two entries per literal slot, for `Sums::ByVariable` (empty otherwise).
     pairs: &'a mut [f64],
     /// `FreeBlocks` bit sets, for `Sums::ByClause` (empty otherwise).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     free8: &'a [u64],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     free4: &'a [u64],
 }
 
@@ -1212,6 +1256,9 @@ unsafe fn clauses<const BY_VARIABLE: bool>(formula: &Formula, p: &Consts, io: &m
         }
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+mod neon;
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {

@@ -372,7 +372,7 @@ impl<'a> FastEuler<'a> {
         match self.imp {
             Kernel::Avx512 => "avx512",
             Kernel::Avx2 => "avx2",
-            Kernel::Scalar => "portable",
+            Kernel::Scalar | Kernel::Neon => "portable",
         }
     }
 
@@ -457,7 +457,7 @@ impl<'a> FastEuler<'a> {
                     Reads::Loads => unsafe { self.step_avx2::<false>() },
                 }
             }
-            Kernel::Scalar => {}
+            Kernel::Scalar | Kernel::Neon => {}
         }
         self.step_portable()
     }
