@@ -74,6 +74,12 @@ s SATISFIABLE
 v 1 -2 3 -4 5 0
 ```
 
+To measure how often a formula is solved, run many seeds at once on one core. Each seed takes exactly the steps it takes alone, and gets one CSV line ([details](docs/many-seeds.md)):
+
+```bash
+./target/release/spinsat <instance.cnf> --seeds 1-64 --max-steps 200000
+```
+
 ## Benchmark Results
 
 Results tracked in a SQLite database (`benchmarks.db`) with full reproducibility metadata. Run official benchmarks with:

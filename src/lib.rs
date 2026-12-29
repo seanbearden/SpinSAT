@@ -1,4 +1,5 @@
 pub mod aligned;
+pub mod batch;
 pub mod cdcl;
 pub mod dmm;
 mod exp;

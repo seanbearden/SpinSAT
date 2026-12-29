@@ -89,6 +89,33 @@ impl RestartMode {
         }
     }
 
+    /// The restart to do as number `restart_count`: this one, unless it cycles.
+    pub(crate) fn at(self, restart_count: u32) -> RestartMode {
+        match self {
+            RestartMode::Cycling => RestartMode::select_for_cycle(restart_count),
+            RestartMode::Cycling2 => RestartMode::select_for_cycle2(restart_count),
+            other => other,
+        }
+    }
+
+    /// Give `state` its start for this restart.
+    pub(crate) fn apply(
+        self,
+        state: &mut DmmState,
+        formula: &Formula,
+        best_voltages: &[f64],
+        seed: u64,
+        config: &SolverConfig,
+    ) {
+        let (decay, noise) = (config.xl_decay, config.restart_noise);
+        match self {
+            RestartMode::Cold | RestartMode::Cycling | RestartMode::Cycling2 => state.restart(formula, seed),
+            RestartMode::Warm => state.warm_restart(formula, best_voltages, seed, decay, noise),
+            RestartMode::WarmRandom => state.warm_random_restart(formula, seed, decay),
+            RestartMode::AntiPhase => state.anti_phase_restart(formula, best_voltages, seed, noise),
+        }
+    }
+
     /// Select the actual restart type for a given restart count when cycling.
     fn select_for_cycle(restart_count: u32) -> RestartMode {
         match restart_count % 4 {
@@ -1109,11 +1136,7 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
             .wrapping_add(restart_count as u64 * 7919);
 
         // Select restart mode
-        let mode = match config.restart_mode {
-            RestartMode::Cycling => RestartMode::select_for_cycle(restart_count),
-            RestartMode::Cycling2 => RestartMode::select_for_cycle2(restart_count),
-            other => other,
-        };
+        let mode = config.restart_mode.at(restart_count);
 
         eprintln!(
             "c Restart {} {:?} {:?} (best unsat: {}, best ever: {}, elapsed: {:.1}s)",
@@ -1125,31 +1148,7 @@ pub fn solve(formula: &mut Formula, params: &Params, config: &SolverConfig) -> S
             start.elapsed().as_secs_f64()
         );
 
-        match mode {
-            RestartMode::Cold | RestartMode::Cycling | RestartMode::Cycling2 => {
-                state.restart(formula, new_seed);
-            }
-            RestartMode::Warm => {
-                state.warm_restart(
-                    formula,
-                    &best_voltages,
-                    new_seed,
-                    config.xl_decay,
-                    config.restart_noise,
-                );
-            }
-            RestartMode::WarmRandom => {
-                state.warm_random_restart(formula, new_seed, config.xl_decay);
-            }
-            RestartMode::AntiPhase => {
-                state.anti_phase_restart(
-                    formula,
-                    &best_voltages,
-                    new_seed,
-                    config.restart_noise,
-                );
-            }
-        }
+        mode.apply(&mut state, formula, &best_voltages, new_seed, config);
 
         // Record restart marker in trace
         if let Some(ref mut t) = tracer {

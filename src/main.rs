@@ -2,6 +2,7 @@ use std::env;
 use std::process;
 
 use spinsat::aligned::CacheAligned;
+use spinsat::batch;
 use spinsat::dmm::Params;
 use spinsat::parser;
 use spinsat::preprocess;
@@ -99,12 +100,31 @@ fn whole_number<T: std::str::FromStr>(args: &[String], i: usize) -> T {
     checked(args, i, "a whole number that is not negative", |_| true)
 }
 
+/// The most seeds `--seeds` takes: a mistyped range should not fill the memory.
+const MOST_SEEDS: usize = 1_000_000;
+
+/// The seeds in a list such as `3,7,20-29`, in its order.
+fn seed_list(text: &str) -> Option<Vec<u64>> {
+    let mut seeds = Vec::new();
+    for part in text.split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let (first, last): (u64, u64) = (first.parse().ok()?, last.parse().ok()?);
+        if last < first || last - first >= (MOST_SEEDS - seeds.len()) as u64 {
+            return None;
+        }
+        seeds.extend(first..=last);
+    }
+    Some(seeds)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
 
     let mut cnf_path: Option<String> = None;
     let mut timeout: f64 = 5000.0;
     let mut seed: u64 = 42;
+    let mut seed_given = false;
+    let mut seeds: Option<Vec<u64>> = None;
     let mut zeta: Option<f64> = None;
     let mut auto_zeta = true;
     let mut strategy = Strategy::Fixed(Method::Euler);
@@ -156,6 +176,16 @@ fn main() {
             "--seed" | "-s" => {
                 i += 1;
                 seed = whole_number(&args, i);
+                seed_given = true;
+            }
+            "--seeds" => {
+                i += 1;
+                seeds = args.get(i).and_then(|s| seed_list(s));
+                if seeds.is_none() {
+                    let given = args.get(i).map_or("nothing".into(), |s| format!("'{s}'"));
+                    eprintln!("Option --seeds needs whole numbers and ranges such as 1-64 or 3,7,20-29, at most {MOST_SEEDS} seeds, got {given}");
+                    process::exit(1);
+                }
             }
             "--zeta" | "-z" => {
                 i += 1;
@@ -405,6 +435,7 @@ fn main() {
                 eprintln!("      --xl-decay <v>      x_l decay factor for warm restarts (default: 0.5)");
                 eprintln!("      --no-restart       Disable restarts (single continuous integration run; overrides --stagnation-patience)");
                 eprintln!("      --fast-kernel      32-bit Euler kernel, 16 clauses at a time. Changes rounding: step counts differ (default: off)");
+                eprintln!("      --seeds <list>     Run many seeds, such as 1-64 or 3,7,20-29, eight at a time on one core; prints a CSV line for each instead of an answer (plain Euler; --timeout is for all together, --max-steps for each)");
                 eprintln!("      --max-steps <n>    Stop with no answer after n integration steps in total (default: no limit)");
                 eprintln!("      --beta <val>       Short-term memory growth rate (default: 20)");
                 eprintln!("      --dt-min <val>     Smallest adaptive time step (default: 2^-7 = 0.0078125)");
@@ -452,6 +483,22 @@ fn main() {
             process::exit(1);
         }
     };
+
+    if seeds.is_some() {
+        let clash = if seed_given {
+            Some("--seed")
+        } else if maxsat_mode {
+            Some("--maxsat")
+        } else if proof_path.is_some() {
+            Some("--proof")
+        } else {
+            None
+        };
+        if let Some(other) = clash {
+            eprintln!("--seeds cannot be combined with {other}");
+            process::exit(1);
+        }
+    }
 
     if proof_path.is_some() && do_preprocess {
         // Preprocessing renumbers variables and drops clauses, and its own steps are
@@ -595,7 +642,10 @@ fn main() {
 
     eprintln!(
         "c Parameters: strategy={:?}, restart_mode={:?}, zeta={:.0e}, seed={}",
-        strategy, restart_mode, params.zeta, seed
+        strategy,
+        restart_mode,
+        params.zeta,
+        seeds.as_ref().map_or(seed.to_string(), |s| format!("{} seeds", s.len())),
     );
     eprintln!(
         "c ODE params: beta={}, gamma={}, delta={}, epsilon={:.0e}, dt_min={:e}",
@@ -665,6 +715,11 @@ fn main() {
         eprintln!("c Restarts: after {} stagnant checks of {} steps", config.stagnation_patience, config.stagnation_check_interval);
     }
 
+    if let Some(what) = seeds.as_ref().and_then(|_| batch::unsupported(&params, &config)) {
+        eprintln!("--seeds runs plain Euler only and cannot be combined with {what}");
+        process::exit(1);
+    }
+
     // Memory guard: estimate allocation before committing to solve.
     // Prevents OOM abort on huge structured instances (no output = silent crash).
     {
@@ -690,7 +745,8 @@ fn main() {
         } else {
             7 * n + 19 * m // + ScratchBuffers
         };
-        let solver_bytes = solver_floats * 8 + formula.block_bytes() as u64;
+        let batch_bytes = if seeds.is_some() { batch::bytes(&formula) } else { 0 };
+        let solver_bytes = solver_floats * 8 + formula.block_bytes() as u64 + batch_bytes;
         let formula_bytes = formula.heap_bytes() as u64;
         let estimated_bytes = solver_bytes + formula_bytes;
         let estimated_mb = estimated_bytes / (1024 * 1024);
@@ -748,6 +804,11 @@ fn main() {
         }
     }
 
+    if let Some(seeds) = seeds {
+        run_seeds(&formula, &params, &config, &seeds);
+        return;
+    }
+
     // Solve
     match solve(&mut formula, &params, &config) {
         SolveResult::Sat(reduced_assignment) => {
@@ -766,6 +827,46 @@ fn main() {
             println!("s UNKNOWN");
         }
     }
+}
+
+/// `--seeds`: run every seed and print one line for each, as it ends.
+fn run_seeds(
+    formula: &spinsat::formula::Formula,
+    params: &Params,
+    config: &SolverConfig,
+    seeds: &[u64],
+) {
+    use std::io::Write;
+    let start = std::time::Instant::now();
+    let (mut solved, mut late, mut steps) = (0usize, 0usize, 0u64);
+    let mut out = std::io::stdout().lock();
+    // A closed pipe (`| head`) ends the program: nobody reads the rest.
+    let mut print = |line: String| {
+        if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+            process::exit(1);
+        }
+    };
+    print("seed,status,steps,restarts,integration_time,peak_xl_max,final_dt,best_unsat".into());
+    batch::solve_seeds(formula, params, config, seeds, |r| {
+        let status = match (&r.solution, r.out_of_time) {
+            (Some(_), _) => "SATISFIABLE",
+            (None, true) => "TIMEOUT",
+            (None, false) => "UNKNOWN",
+        };
+        solved += usize::from(r.solution.is_some());
+        late += usize::from(r.out_of_time);
+        steps += r.steps;
+        print(format!(
+            "{},{status},{},{},{:.6e},{:.6e},{:.6e},{}",
+            r.seed, r.steps, r.restarts, r.integration_time, r.peak_xl_max, r.final_dt, r.best_unsat
+        ));
+    });
+    let seconds = start.elapsed().as_secs_f64();
+    eprintln!(
+        "c Seeds: {solved} of {} solved, {late} cut off by the time limit, {steps} steps in {seconds:.3}s ({:.0} steps/s)",
+        seeds.len(),
+        steps as f64 / seconds.max(1e-9),
+    );
 }
 
 /// MaxSAT mode: integrate to the time limit and print the best assignment in
