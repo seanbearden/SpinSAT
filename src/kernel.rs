@@ -44,7 +44,7 @@
 
 use std::sync::OnceLock;
 
-use crate::dmm::{Derivatives, DmmState, Params};
+use crate::dmm::{clause_constraint, Derivatives, DmmState, Params};
 use crate::formula::Formula;
 
 /// Which implementation computes the derivatives. All give identical results.
@@ -101,7 +101,7 @@ impl Kernel {
 
     /// Whether this CPU can run the kernel. Cheap: the feature checks are cached.
     #[inline]
-    fn runnable(self) -> bool {
+    pub(crate) fn runnable(self) -> bool {
         match self {
             Kernel::Scalar => true,
             #[cfg(target_arch = "x86_64")]
@@ -138,6 +138,12 @@ pub const BY_VARIABLE_MAX_LITERALS: usize = 1 << 15;
 /// quarter ahead in the derivative below 0.15.
 const FREE_SHARE_MIN: f64 = 0.65;
 
+/// The same where the lean blocks run, which are faster. Measured on a Xeon of
+/// family 6, model 207, with gathers (planted 3-SAT, AVX-512): `ByClause` a
+/// fifth behind at a share of 0.02 (60 variables), level within the noise at
+/// 0.28 (200), 0 to 4% ahead at 0.43 (300), 0 to 15% at 0.53 (400).
+const FREE_SHARE_MIN_LEAN: f64 = 0.33;
+
 impl Sums {
     /// The order the solver uses for this formula with this kernel and way of
     /// reading, unless the environment variable `SPINSAT_SUMS` says `clause`
@@ -147,10 +153,10 @@ impl Sums {
     /// scattered numbers with one instruction; only up to
     /// `BY_VARIABLE_MAX_LITERALS` literals; and only where consecutive clauses
     /// often share a variable, so that `ByClause` finds few free blocks. In
-    /// random 3-SAT that means fewer than about 700 variables. Even there the
-    /// lean blocks with plain loads are ahead (by 3 to 27% from 100 to 2,000
-    /// variables, 2 to 3% behind at 60), so it is left for gathers and for
-    /// runs that skip clauses.
+    /// random 3-SAT that means fewer than about 700 variables in runs that skip
+    /// clauses, and fewer than about 230 in others. Even there the lean blocks
+    /// with plain loads are ahead (by 3 to 27% from 100 to 2,000 variables, 2
+    /// to 3% behind at 60), so it is left for gathers and for skipping.
     pub fn best(kernel: Kernel, reads: Reads, params: &Params, formula: &Formula) -> Sums {
         static ASKED: OnceLock<Option<Sums>> = OnceLock::new();
         let asked = *ASKED.get_or_init(|| {
@@ -160,11 +166,13 @@ impl Sums {
                 _ => None,
             }
         });
+        let skipping = params.activity_threshold > 0.0;
+        let enough = if skipping { FREE_SHARE_MIN } else { FREE_SHARE_MIN_LEAN };
         asked.unwrap_or(
             if kernel == Kernel::Avx512
-                && (reads == Reads::Gather || params.activity_threshold > 0.0)
+                && (reads == Reads::Gather || skipping)
                 && formula.total_literals() <= BY_VARIABLE_MAX_LITERALS
-                && !formula.free_blocks().mostly_free
+                && formula.free_blocks().share < enough
             {
                 Sums::ByVariable
             } else {
@@ -364,8 +372,8 @@ pub(crate) struct FreeBlocks {
     eight: Vec<u64>,
     /// The same for blocks of four.
     four: Vec<u64>,
-    /// At least `FREE_SHARE_MIN` of all clauses are in free blocks of eight.
-    mostly_free: bool,
+    /// The share of all clauses that are in free blocks of eight.
+    share: f64,
 }
 
 /// A block of eight 3-literal clauses, taken apart once for the lean blocks.
@@ -413,7 +421,7 @@ pub(crate) fn blocks8(formula: &Formula) -> Vec<Block8> {
 impl FreeBlocks {
     pub(crate) fn build(formula: &Formula) -> FreeBlocks {
         let words = formula.num_clauses() / 64 + 1;
-        let mut t = FreeBlocks { eight: vec![0; words], four: vec![0; words], mostly_free: false };
+        let mut t = FreeBlocks { eight: vec![0; words], four: vec![0; words], share: 0.0 };
         let starts = formula.starts();
         let lits = formula.packed();
         // seen[v] = the last block that named variable v, counted from 1.
@@ -443,7 +451,7 @@ impl FreeBlocks {
             }
         }
         let free: usize = t.eight.iter().map(|w| w.count_ones() as usize).sum();
-        t.mostly_free = (8 * free) as f64 >= FREE_SHARE_MIN * formula.num_clauses() as f64;
+        t.share = (8 * free) as f64 / formula.num_clauses().max(1) as f64;
         t
     }
 
@@ -678,6 +686,67 @@ fn euler_update_body(state: &mut DmmState, derivs: &Derivatives, dt: f64) {
     }
     for (x, &dx) in state.v.iter_mut().zip(&derivs.dv) {
         *x = (*x + dx * dt).clamp(-1.0, 1.0);
+    }
+}
+
+/// `out[i] = f([ins[0][i], ins[1][i], ...])` for every i, compiled once per
+/// kernel so that the compiler may use its vectors. Rust never fuses or
+/// reorders operations, so the kernel changes no bit.
+pub fn map<const K: usize>(
+    kernel: Kernel,
+    out: &mut [f64],
+    ins: [&[f64]; K],
+    f: impl Fn([f64; K]) -> f64,
+) {
+    assert!(ins.iter().all(|x| x.len() == out.len()), "buffers differ in size");
+    match kernel {
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx2 if kernel.runnable() => unsafe { x86::map_avx2(out, ins, f) },
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx512 if kernel.runnable() => unsafe { x86::map_avx512(out, ins, f) },
+        _ => map_body(out, ins, f),
+    }
+}
+
+#[inline(always)]
+fn map_body<const K: usize>(out: &mut [f64], ins: [&[f64]; K], f: impl Fn([f64; K]) -> f64) {
+    let n = out.len();
+    let ins = ins.map(|x| &x[..n]);
+    for (i, out) in out.iter_mut().enumerate() {
+        // Safety: every slice was cut to n entries above.
+        *out = f(std::array::from_fn(|k| unsafe { *ins[k].get_unchecked(i) }));
+    }
+}
+
+/// C_m of every clause (Eq. 1): `clause_constraint` for all of them at once.
+pub fn clause_constraints(kernel: Kernel, formula: &Formula, v: &[f64], c_m: &mut [f64]) {
+    assert!(v.len() == formula.num_vars && c_m.len() == formula.num_clauses(), "buffers do not match the formula");
+    assert!(kernel.runnable(), "this CPU cannot run the {} kernel", kernel.name());
+    let gather = Reads::best(kernel) == Reads::Gather;
+    for run in formula.runs() {
+        let mut m = run.start;
+        if run.three {
+            let lits = &formula.packed()[formula.starts()[m]..][..3 * run.len];
+            let c = &mut c_m[m..m + run.len];
+            // Safety: three literals per entry of `c`, variables below `num_vars`
+            // (kept by `Formula`), and the CPU can run the kernel.
+            m += unsafe {
+                match (kernel, gather) {
+                    #[cfg(target_arch = "x86_64")]
+                    (Kernel::Avx2, true) => x86::constraints4::<true>(lits, v, c),
+                    #[cfg(target_arch = "x86_64")]
+                    (Kernel::Avx2, false) => x86::constraints4::<false>(lits, v, c),
+                    #[cfg(target_arch = "x86_64")]
+                    (Kernel::Avx512, true) => x86::constraints8::<true>(lits, v, c),
+                    #[cfg(target_arch = "x86_64")]
+                    (Kernel::Avx512, false) => x86::constraints8::<false>(lits, v, c),
+                    _ => 0,
+                }
+            };
+        }
+        for m in m..run.start + run.len {
+            c_m[m] = clause_constraint(formula, m, v);
+        }
     }
 }
 
@@ -1017,6 +1086,68 @@ mod x86 {
     #[target_feature(enable = "avx512f,avx2")]
     pub(super) unsafe fn max_with_avx512(xs: &[f64], floor: f64) -> f64 {
         max_with_body(xs, floor)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn map_avx2<const K: usize>(
+        out: &mut [f64],
+        ins: [&[f64]; K],
+        f: impl Fn([f64; K]) -> f64,
+    ) {
+        map_body(out, ins, f)
+    }
+
+    #[target_feature(enable = "avx512f,avx2")]
+    pub(super) unsafe fn map_avx512<const K: usize>(
+        out: &mut [f64],
+        ins: [&[f64]; K],
+        f: impl Fn([f64; K]) -> f64,
+    ) {
+        map_body(out, ins, f)
+    }
+
+    /// C_m of 3-literal clauses, eight at a time; returns how many are done.
+    /// `lits` has three packed literals for each entry of `c_m`.
+    #[target_feature(enable = "avx512f,avx2")]
+    pub(super) unsafe fn constraints8<const GATHER: bool>(lits: &[u32], v: &[f64], c_m: &mut [f64]) -> usize {
+        let one = _mm512_set1_pd(1.0);
+        let every_third = _mm256_setr_epi32(0, 3, 6, 9, 12, 15, 18, 21);
+        let blocks = c_m.len() / 8;
+        for b in 0..blocks {
+            let lp = lits.as_ptr().add(24 * b);
+            let mut min = _mm512_set1_pd(2.0);
+            for i in 0..3 {
+                let lit = _mm256_i32gather_epi32::<4>(lp.add(i) as *const i32, every_third);
+                let x = read8::<GATHER>(v.as_ptr(), _mm256_srli_epi32::<1>(lit), lp.add(i));
+                let sign = _mm512_slli_epi64::<63>(_mm512_cvtepu32_epi64(lit));
+                let x = _mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(x), sign));
+                // The second operand where either is NaN, as `val < min_val` keeps it.
+                min = _mm512_min_pd(_mm512_sub_pd(one, x), min);
+            }
+            _mm512_storeu_pd(c_m.as_mut_ptr().add(8 * b), _mm512_mul_pd(_mm512_set1_pd(0.5), min));
+        }
+        8 * blocks
+    }
+
+    /// The same, four at a time.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn constraints4<const GATHER: bool>(lits: &[u32], v: &[f64], c_m: &mut [f64]) -> usize {
+        let one = _mm256_set1_pd(1.0);
+        let blocks = c_m.len() / 4;
+        for b in 0..blocks {
+            let lp = lits.as_ptr().add(12 * b);
+            let mut min = _mm256_set1_pd(2.0);
+            for i in 0..3 {
+                let at = |k: usize| *lp.add(3 * k + i) as i32;
+                let lit = _mm_setr_epi32(at(0), at(1), at(2), at(3));
+                let x = read4::<GATHER>(v.as_ptr(), _mm_srli_epi32::<1>(lit), lp.add(i));
+                let sign = _mm256_slli_epi64::<63>(_mm256_cvtepu32_epi64(lit));
+                let x = _mm256_xor_pd(x, _mm256_castsi256_pd(sign));
+                min = _mm256_min_pd(_mm256_sub_pd(one, x), min);
+            }
+            _mm256_storeu_pd(c_m.as_mut_ptr().add(4 * b), _mm256_mul_pd(_mm256_set1_pd(0.5), min));
+        }
+        4 * blocks
     }
 
     /// Adds the gradient and rigidity terms of `N` clauses to `dv`, one clause

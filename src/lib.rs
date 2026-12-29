@@ -1,6 +1,8 @@
 pub mod aligned;
 pub mod cdcl;
 pub mod dmm;
+mod exp;
+mod exp_table;
 pub mod fast;
 pub mod finisher;
 pub mod formula;

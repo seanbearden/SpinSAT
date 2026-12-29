@@ -65,8 +65,9 @@ Both give the same bits. The solver sums by clause, except where all four of
 these hold: the kernel is `avx512`; the lean blocks with plain loads cannot be
 used (the machine reads with gathers, or `--activity-threshold` is set); the
 formula has at most 32,768 literals (`BY_VARIABLE_MAX_LITERALS`; beyond that
-the buffer leaves the second-level cache); and fewer than 65% of the clauses
-are in free blocks of eight (`FREE_SHARE_MIN`). The last happens in small
+the buffer leaves the second-level cache); and few clauses are in free blocks
+of eight: under 33% (`FREE_SHARE_MIN_LEAN`), or under 65% with
+`--activity-threshold` (`FREE_SHARE_MIN`). The last happens in small
 formulas and in formulas whose neighboring clauses share variables. Both
 limits were set on one machine, with 2 MB of second-level cache per core;
 neither has been measured on the competition's Xeon 8368, which has 1.25 MB.
@@ -133,6 +134,33 @@ speed for its first 0.1 to 1.5 ms.)
 The code reads through `read_volatile`, because the compiler otherwise
 recognizes eight loads and turns them back into a gather.
 
+### The exact memory update
+
+All methods except Euler advance x_s by the exact solution for a frozen C_m,
+`(x_s + ε)·exp(β(C_m - γ)·dt) - ε`. `src/exp.rs` computes it for eight clauses
+(AVX-512) or four (AVX2) at once, with the bits that one call of the library's
+`exp` per clause gives.
+
+Two accurate versions of `exp` still differ in the last bit now and then, so
+this needs the library's own algorithm. glibc and musl share one, from Arm's
+Optimized Routines (S. Nagy, MIT license): with k = round(128 x / ln 2) and
+r = x - k ln 2 / 128, e^x = 2^(k/128) · e^r, where the power comes from a table
+of 128 entries and e^r - 1 from a polynomial of degree five. They round
+differently:
+
+* **glibc** uses fused multiply-adds on a CPU that has them;
+* **musl**, which the released binary links, rounds each product.
+
+So these methods have always given slightly different trajectories in a
+`cargo build` and in the released binary. That is still so: before its first
+use, the solver compares both versions with the linked `exp` on 32,768 values
+(about 0.2 ms) and uses the one that agrees everywhere. The two differ in about
+one value in 2,000. If neither agrees (another library), it calls `exp` one
+clause at a time, as before. `scripts/gen_exp_table.py` makes the table.
+
+The remaining loops of a step (`kernel::map`, `clause_constraints`) are the
+plain ones, compiled once per kernel.
+
 ### How often a block is free
 
 In random 3-SAT eight clauses rarely meet: they name 24 variables out of N, so
@@ -153,6 +181,16 @@ both ways of reading:
 * whole trajectories of thousands of Euler steps under five parameter sets;
 * the solver's own `euler_step`;
 * state fingerprints recorded from the unchanged v0.5.15 library.
+
+`tests/stages_bit_identical.rs` does the same for the other methods: it carries
+the steps of v0.5.22 and follows them for up to 3,000 steps, with rejected BS3
+steps, resets of the long-term memory, clause skipping and very large dt. The
+tests in `src/exp.rs` compare more than a million values with the linked
+library. They passed with glibc and, built separately, with musl. Of 41 errors
+planted in this code, the tests catch 36. The five others change no result: the
+last bit of the polynomial's smallest coefficient, a bound on ε the solver
+never reaches, two checks for NaN that were redundant and are gone, and a
+choice between two ways with equal results.
 
 The random states include voltages outside [-1, 1], where the lean blocks must
 not run. Of 22 errors planted in the lean blocks and the code around them (a
@@ -379,6 +417,65 @@ The two rounds of one file differ by 1.7% (median; 7.8% at worst).
 
 Program and rows: `tools/lean-blocks/`.
 
+On a third machine (Xeon at 2.10 GHz, family 6, model 207), where a gather and
+eight plain loads cost about the same, this change gains 1.36 to 1.49x with
+AVX2 up to 8,000 variables and 1.28 to 1.37x above; with AVX-512 1.02 to 1.05x
+at 500 variables, 1.12 to 1.23x from 750 to 3,000 and 1.04 to 1.08x above.
+
+### The other integration methods
+
+Trapezoid, RK4, BS3 and Strang spent over half of each step on the exact
+x_s update, one call of `exp` per clause and stage (see "The exact memory update").
+Measured on a third machine, an Intel Xeon at 2.10 GHz (family 6, model 207),
+2026-12-29. Old is main at `1666471`, new is this change; both are linked into
+one program and take turns from the same state. Each cell is the mean of two
+rounds of the median gain, and in brackets the new time per step in
+microseconds. The state after every turn was the same, bit for bit.
+
+AVX-512:
+
+| Variables | Trapezoid | RK4 | BS3 | Strang |
+|---|---|---|---|---|
+| 500 | 1.94x (22) | 1.93x (45) | 1.91x (35) | 2.28x (58) |
+| 1,000 | 1.92x (39) | 1.94x (79) | 1.90x (64) | 1.92x (103) |
+| 2,000 | 1.92x (80) | 1.92x (160) | 1.95x (125) | 1.92x (206) |
+| 8,000 | 1.65x (485) | 1.62x (958) | 1.64x (791) | 2.00x (1,171) |
+| 20,000 | 1.48x (1,430) | 1.55x (2,790) | 1.52x (2,247) | 1.64x (3,415) |
+| 50,000 | 1.46x (3,782) | 1.48x (7,920) | 1.46x (6,620) | 1.64x (9,802) |
+
+AVX2:
+
+| Variables | Trapezoid | RK4 | BS3 | Strang |
+|---|---|---|---|---|
+| 500 | 1.67x (26) | 1.71x (53) | 1.72x (41) | 1.95x (68) |
+| 1,000 | 1.65x (52) | 1.71x (102) | 1.71x (79) | 1.65x (132) |
+| 2,000 | 1.65x (105) | 1.65x (210) | 1.62x (167) | 1.63x (267) |
+| 8,000 | 1.54x (521) | 1.54x (1,036) | 1.62x (811) | 1.85x (1,288) |
+| 20,000 | 1.42x (1,478) | 1.48x (2,939) | 1.50x (2,325) | 1.56x (3,631) |
+| 50,000 | 1.42x (4,077) | 1.42x (8,508) | 1.47x (6,822) | 1.50x (10,596) |
+
+Euler does not use the exact update; its steps are unchanged (0.96 to 1.05x,
+and 1.0 to 1.14x at 500 variables with AVX-512).
+
+* **Strang at 500 variables** is a special case: that run reaches a solution,
+  after which dt grows and the old code spent its time in the slow path of
+  `exp` for huge exponents.
+* **Wider or mixed clauses** gain less, because their derivatives take the
+  general one-clause code: 1.04 to 1.08x on a 5-SAT formula, 1.36 to 1.46x on
+  3-SAT with 30% two-literal clauses.
+* **The scalar kernel** (no AVX2) gains nothing: 0.97 to 1.03x.
+* **Whole runs** (`-s 1 --max-steps 6000 --no-restart`, five files from 500 to
+  2,000 variables, AVX-512, CPU time, best of five): a median of 1.8x over the
+  20 pairs of file and method, from 1.65 to 1.88x but for two (1.26 and
+  1.56x). Same steps, output and diagnostics in all 125 pairs of runs, Euler
+  included.
+* **The released binary** links musl, whose rounding needs separate multiplies
+  and adds. There the vector `exp` takes about 1.7 ns per clause with AVX-512
+  and 2.1 with AVX2, against 1.5 and 1.9 with glibc and 4.8 one at a time. Its
+  whole steps were not timed.
+
+Program and rows: `tools/exact-memory/`.
+
 The comparisons with the fast kernel below were made before free blocks, plain
 loads and lean blocks. Its lead over the default kernel is much smaller now.
 On the Ice Lake machine it is about level at 500 variables, up to 1.2 times
@@ -389,9 +486,6 @@ set. The two kernels did not take turns there, so those are rough.
 
 * **ARM.** A Raspberry Pi or an Apple-silicon Mac runs the `scalar` kernel.
   A NEON kernel (two clauses at once) is possible under the same rule.
-* **The other integration methods.** Trapezoid, RK4, BS3 and Strang call the
-  same derivative kernel, so they gain too, but their own update loops are
-  unchanged and their speed was not measured here.
 * **A fast kernel for the other methods, for `--ser`, for
   `--activity-threshold` and for the sparse engine.** The fast kernel below
   covers plain Euler only.
