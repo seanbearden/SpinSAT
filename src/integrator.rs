@@ -1,5 +1,7 @@
-use crate::dmm::{clause_constraint, compute_derivatives, Derivatives, DmmState, Params};
+use crate::dmm::{compute_derivatives, Derivatives, DmmState, Params};
+use crate::exp::ShortMemory;
 use crate::formula::Formula;
+use crate::kernel::{clause_constraints, euler_update, map, max_abs, Kernel};
 use crate::sparse_deriv::SparseDerivEngine;
 
 /// Selects which derivative computation engine to use.
@@ -64,7 +66,7 @@ impl Method {
 /// Compute adaptive time step from voltage derivatives.
 #[inline]
 fn adaptive_dt(dv: &[f64], params: &Params) -> f64 {
-    let max_dv = crate::kernel::max_abs(crate::kernel::Kernel::best(), dv);
+    let max_dv = max_abs(Kernel::best(), dv);
     if max_dv > 0.0 {
         (params.dt_max.min(1.0 / max_dv)).max(params.dt_min)
     } else {
@@ -72,14 +74,12 @@ fn adaptive_dt(dv: &[f64], params: &Params) -> f64 {
     }
 }
 
-/// Compute analytical x_s update for one clause.
-/// Exact solution of dx_s/dt = β(x_s + ε)(C_m - γ) with C_m frozen over the step.
-/// The Euler steps do not use this: there the plain linear update needs far fewer
-/// steps (see `euler_updates_short_memory_linearly`).
+/// The exact x_s update over a step dt with C_m frozen. The Euler steps do not
+/// use this: there the plain linear update needs far fewer steps (see
+/// `euler_updates_short_memory_linearly`).
 #[inline]
-fn analytical_xs(x_s: f64, c_m: f64, dt: f64, beta: f64, epsilon: f64, gamma: f64) -> f64 {
-    let exponent = beta * (c_m - gamma) * dt;
-    ((x_s + epsilon) * exponent.exp() - epsilon).clamp(0.0, 1.0)
+fn short_memory(params: &Params, dt: f64) -> ShortMemory {
+    ShortMemory { beta: params.beta, epsilon: params.epsilon, gamma: params.gamma, dt }
 }
 
 /// PI step size controller for embedded RK methods.
@@ -239,30 +239,20 @@ impl ScratchBuffers {
     }
 }
 
-/// Set tmp_state = base_state + dt * derivatives, with clamping.
-/// Uses analytical x_s update (exact solution with C_m frozen) instead of Euler step.
-fn set_tmp_state(
-    tmp: &mut DmmState,
-    base: &DmmState,
-    dv: &[f64],
-    c_m: &[f64],
-    dx_l: &[f64],
-    dt: f64,
-    params: &Params,
-) {
-    for i in 0..base.v.len() {
-        tmp.v[i] = (base.v[i] + dt * dv[i]).clamp(-1.0, 1.0);
-    }
-    for i in 0..base.x_s.len() {
-        tmp.x_s[i] =
-            analytical_xs(base.x_s[i], c_m[i], dt, params.beta, params.epsilon, params.gamma);
-    }
-    for i in 0..base.x_l.len() {
-        tmp.x_l[i] = (base.x_l[i] + dt * dx_l[i]).clamp(1.0, base.max_xl);
-    }
-    // Copy alpha_m from base (it doesn't change during intermediate steps)
-    tmp.alpha_m.clear();
-    tmp.alpha_m.extend_from_slice(&base.alpha_m);
+/// The state in which the next stage is evaluated: `tmp` = `base` advanced by dt
+/// along the derivatives `k`, with clamping, and x_s by its exact solution.
+/// `tmp.alpha_m` is left alone; see `copy_rates`.
+fn stage(tmp: &mut DmmState, base: &DmmState, k: &Derivatives, dt: f64, params: &Params) {
+    let kernel = Kernel::best();
+    let max_xl = base.max_xl;
+    map(kernel, &mut tmp.v, [&base.v, &k.dv], |[v, dv]| (v + dt * dv).clamp(-1.0, 1.0));
+    short_memory(params, dt).update(kernel, &mut tmp.x_s, &base.x_s, &k.c_m);
+    map(kernel, &mut tmp.x_l, [&base.x_l, &k.dx_l], |[x, dx]| (x + dt * dx).clamp(1.0, max_xl));
+}
+
+/// Once per step, before the first stage: alpha_m does not change within a step.
+fn copy_rates(tmp: &mut DmmState, base: &DmmState) {
+    tmp.alpha_m.clone_from(&base.alpha_m);
 }
 
 /// Perform one integration step using the selected method.
@@ -275,19 +265,9 @@ pub fn integration_step(
     scratch: &mut ScratchBuffers,
     dt: f64,
 ) -> f64 {
-    match method {
-        Method::Euler => euler_step(formula, state, params, derivs, dt),
-        Method::Trapezoid => trapezoid_step(formula, state, params, derivs, scratch, dt),
-        Method::Rk4 => rk4_step(formula, state, params, derivs, scratch, dt),
-        Method::Bs3 => {
-            // BS3 without FSAL/PI falls back to a single step with heuristic dt.
-            // For proper BS3 usage, call bs3_step_with_pi directly.
-            bs3_step(formula, state, params, derivs, scratch, dt)
-        }
-        Method::Strang => {
-            strang_step(formula, state, params, derivs, scratch, dt)
-        }
-    }
+    integration_step_with_engine(
+        method, formula, state, params, derivs, scratch, dt, &mut DerivEngine::Loop,
+    )
 }
 
 /// Perform one integration step using a specific derivative engine.
@@ -302,18 +282,18 @@ pub fn integration_step_with_engine(
     engine: &mut DerivEngine,
 ) -> f64 {
     match method {
-        Method::Euler => euler_step_with_engine(formula, state, params, derivs, dt, engine),
+        Method::Euler => euler_step_using(formula, state, params, derivs, dt, engine),
         Method::Trapezoid => {
-            trapezoid_step_with_engine(formula, state, params, derivs, scratch, dt, engine)
+            trapezoid_step(formula, state, params, derivs, scratch, dt, engine)
         }
         Method::Rk4 => {
-            rk4_step_with_engine(formula, state, params, derivs, scratch, dt, engine)
+            rk4_step(formula, state, params, derivs, scratch, dt, engine)
         }
         Method::Bs3 => {
-            bs3_step_with_engine(formula, state, params, derivs, scratch, dt, engine)
+            bs3_step(formula, state, params, derivs, scratch, dt, engine)
         }
         Method::Strang => {
-            strang_step_with_engine(formula, state, params, derivs, scratch, dt, engine)
+            strang_step(formula, state, params, derivs, scratch, dt, engine)
         }
     }
 }
@@ -332,94 +312,39 @@ pub fn bs3_step_with_pi(
     pi: &mut PiController,
     engine: &mut DerivEngine,
 ) -> (f64, f64) {
-    let m = formula.num_clauses();
-    let n = formula.num_vars;
+    let kernel = Kernel::best();
 
     // Stage 1: use FSAL cache or compute fresh
     if fsal.valid {
-        // Copy cached FSAL derivs into derivs
-        derivs.dv.copy_from_slice(&fsal.derivs.dv);
-        derivs.dx_s.copy_from_slice(&fsal.derivs.dx_s);
-        derivs.dx_l.copy_from_slice(&fsal.derivs.dx_l);
-        derivs.c_m.copy_from_slice(&fsal.derivs.c_m);
+        std::mem::swap(derivs, &mut fsal.derivs);
     } else {
         engine.compute(formula, state, params, derivs);
     }
 
     let dt = pi.dt;
-    let tmp = scratch.tmp_state.as_mut().unwrap();
+    let ScratchBuffers { tmp_state: Some(tmp), d2: Some(d2), d3: Some(d3), d4: Some(d4) } = scratch else {
+        panic!("BS3 needs scratch buffers");
+    };
+    bs3_advance(formula, state, params, derivs, tmp, d2, d3, &mut d4.c_m, dt, engine);
 
-    // Stage 2: k2 at y + dt/2 * k1
-    let half_dt = dt * 0.5;
-    set_tmp_state(tmp, state, &derivs.dv, &derivs.c_m, &derivs.dx_l, half_dt, params);
-    let d2 = scratch.d2.as_mut().unwrap();
-    engine.compute(formula, tmp, params, d2);
-
-    // Stage 3: k3 at y + 3/4*dt * k2
-    let three_quarter_dt = dt * 0.75;
-    set_tmp_v_only(tmp, state, &d2.dv, three_quarter_dt);
-    for i in 0..m {
-        tmp.x_s[i] =
-            analytical_xs(state.x_s[i], d2.c_m[i], three_quarter_dt, params.beta, params.epsilon, params.gamma);
-    }
-    for i in 0..m {
-        tmp.x_l[i] = (state.x_l[i] + three_quarter_dt * d2.dx_l[i]).clamp(1.0, state.max_xl);
-    }
-    let d3 = scratch.d3.as_mut().unwrap();
-    engine.compute(formula, tmp, params, d3);
-
-    // 3rd-order solution: y_new = y + dt * (2/9*k1 + 1/3*k2 + 4/9*k3)
-    // Compute error estimate: err = y_3rd - y_2nd
-    //   = dt * ((2/9 - 7/24)*k1 + (1/3 - 1/4)*k2 + (4/9 - 1/3)*k3 - 1/8*k4)
-    //   = dt * (-1/72*k1 + 1/12*k2 + 1/9*k3 - 1/8*k4)
-    // But we need k4 first, which requires the 3rd-order state.
-
-    // Apply 3rd-order update to get new state
-    let c1 = 2.0 / 9.0;
-    let c2 = 1.0 / 3.0;
-    let c3 = 4.0 / 9.0;
-
-    // Save old state for potential rejection
-    let v_old: Vec<f64> = state.v.clone();
-    let xs_old: Vec<f64> = state.x_s.clone();
-    let xl_old: Vec<f64> = state.x_l.clone();
-    let t_old = state.t;
-
-    for i in 0..m {
-        let dx = c1 * derivs.dx_l[i] + c2 * d2.dx_l[i] + c3 * d3.dx_l[i];
-        state.x_l[i] = (state.x_l[i] + dt * dx).clamp(1.0, state.max_xl);
-    }
-    for i in 0..m {
-        let avg_cm = c1 * derivs.c_m[i] + c2 * d2.c_m[i] + c3 * d3.c_m[i];
-        state.x_s[i] = analytical_xs(
-            state.x_s[i], avg_cm, dt, params.beta, params.epsilon, params.gamma,
-        );
-    }
-    for i in 0..n {
-        let dx = c1 * derivs.dv[i] + c2 * d2.dv[i] + c3 * d3.dv[i];
-        state.v[i] = (state.v[i] + dt * dx).clamp(-1.0, 1.0);
-    }
-
+    // From here `state` is the new state and `tmp` the old one, kept for a rejection.
     // Stage 4 (FSAL): k4 at the new state
     engine.compute(formula, state, params, &mut fsal.derivs);
 
     // Error estimate: diff between 3rd and 2nd order solutions (voltage only)
-    // err = dt * (-1/72*k1 + 1/12*k2 + 1/9*k3 - 1/8*k4)
+    //   dt * ((2/9 - 7/24)*k1 + (1/3 - 1/4)*k2 + (4/9 - 1/3)*k3 - 1/8*k4)
+    //   = dt * (-1/72*k1 + 1/12*k2 + 1/9*k3 - 1/8*k4)
     let e1 = -1.0 / 72.0;
     let e2 = 1.0 / 12.0;
     let e3 = 1.0 / 9.0;
     let e4 = -1.0 / 8.0;
-
-    let mut err_max: f64 = 0.0;
-    for i in 0..n {
-        let ei = dt * (e1 * derivs.dv[i] + e2 * d2.dv[i] + e3 * d3.dv[i] + e4 * fsal.derivs.dv[i]);
+    let ks = [&derivs.dv[..], &d2.dv, &d3.dv, &fsal.derivs.dv, &state.v, &tmp.v];
+    map(kernel, &mut d4.dv, ks, |[k1, k2, k3, k4, v_new, v_old]| {
+        let ei = dt * (e1 * k1 + e2 * k2 + e3 * k3 + e4 * k4);
         // Scale by max(|v_old|, |v_new|, threshold) for relative error
-        let scale = state.v[i].abs().max(v_old[i].abs()).max(0.1);
-        let rel_err = (ei / scale).abs();
-        if rel_err > err_max {
-            err_max = rel_err;
-        }
-    }
+        ei / v_new.abs().max(v_old.abs()).max(0.1)
+    });
+    let err_max = max_abs(kernel, &d4.dv);
 
     let (accepted, _new_dt) = pi.propose(err_max);
 
@@ -433,23 +358,58 @@ pub fn bs3_step_with_pi(
         fsal.valid = state.last_alpha_adjust_t == adjusted_at;
         (dt, err_max)
     } else {
-        // Reject: restore old state
-        state.v.copy_from_slice(&v_old);
-        state.x_s.copy_from_slice(&xs_old);
-        state.x_l.copy_from_slice(&xl_old);
-        state.t = t_old;
+        // Reject: back to the old state
+        swap_state(state, tmp);
         fsal.valid = false;
         // Return negative dt to signal rejection to caller
         (-dt, err_max)
     }
 }
 
-/// Helper: set only the voltage part of tmp_state (for BS3 stage 3 with non-standard coefficients).
-#[inline]
-fn set_tmp_v_only(tmp: &mut DmmState, base: &DmmState, dv: &[f64], dt: f64) {
-    for i in 0..base.v.len() {
-        tmp.v[i] = (base.v[i] + dt * dv[i]).clamp(-1.0, 1.0);
-    }
+/// Exchanges voltages and memories; alpha_m and the clock stay.
+fn swap_state(a: &mut DmmState, b: &mut DmmState) {
+    std::mem::swap(&mut a.v, &mut b.v);
+    std::mem::swap(&mut a.x_s, &mut b.x_s);
+    std::mem::swap(&mut a.x_l, &mut b.x_l);
+}
+
+/// Stages 2 and 3 of BS3 and the 3rd-order update
+/// y_new = y + dt * (2/9*k1 + 1/3*k2 + 4/9*k3), given k1 in `k1`.
+/// Leaves the old state in `tmp`. `mean` is work space, one entry per clause.
+#[allow(clippy::too_many_arguments)]
+fn bs3_advance(
+    formula: &Formula,
+    state: &mut DmmState,
+    params: &Params,
+    k1: &Derivatives,
+    tmp: &mut DmmState,
+    k2: &mut Derivatives,
+    k3: &mut Derivatives,
+    mean: &mut [f64],
+    dt: f64,
+    engine: &mut DerivEngine,
+) {
+    let kernel = Kernel::best();
+    let max_xl = state.max_xl;
+    copy_rates(tmp, state);
+    stage(tmp, state, k1, dt * 0.5, params);
+    engine.compute(formula, tmp, params, k2);
+    stage(tmp, state, k2, dt * 0.75, params);
+    engine.compute(formula, tmp, params, k3);
+
+    let c1 = 2.0 / 9.0;
+    let c2 = 1.0 / 3.0;
+    let c3 = 4.0 / 9.0;
+    let mix = move |k1: f64, k2: f64, k3: f64| c1 * k1 + c2 * k2 + c3 * k3;
+    map(kernel, &mut tmp.x_l, [&state.x_l, &k1.dx_l, &k2.dx_l, &k3.dx_l], |[x, k1, k2, k3]| {
+        (x + dt * mix(k1, k2, k3)).clamp(1.0, max_xl)
+    });
+    map(kernel, mean, [&k1.c_m, &k2.c_m, &k3.c_m], |[k1, k2, k3]| mix(k1, k2, k3));
+    short_memory(params, dt).update(kernel, &mut tmp.x_s, &state.x_s, mean);
+    map(kernel, &mut tmp.v, [&state.v, &k1.dv, &k2.dv, &k3.dv], |[v, k1, k2, k3]| {
+        (v + dt * mix(k1, k2, k3)).clamp(-1.0, 1.0)
+    });
+    swap_state(state, tmp);
 }
 
 /// Forward Euler integration step.
@@ -460,16 +420,20 @@ pub fn euler_step(
     derivs: &mut Derivatives,
     dt: f64,
 ) -> f64 {
-    compute_derivatives(formula, state, params, derivs);
+    euler_step_using(formula, state, params, derivs, dt, &mut DerivEngine::Loop)
+}
 
-    let actual_dt = if dt < 0.0 {
-        adaptive_dt(&derivs.dv, params)
-    } else {
-        dt
-    };
-
-    crate::kernel::euler_update(crate::kernel::Kernel::best(), state, derivs, actual_dt);
-
+fn euler_step_using(
+    formula: &Formula,
+    state: &mut DmmState,
+    params: &Params,
+    derivs: &mut Derivatives,
+    dt: f64,
+    engine: &mut DerivEngine,
+) -> f64 {
+    engine.compute(formula, state, params, derivs);
+    let actual_dt = if dt < 0.0 { adaptive_dt(&derivs.dv, params) } else { dt };
+    euler_update(Kernel::best(), state, derivs, actual_dt);
     post_step(state, params, actual_dt);
     actual_dt
 }
@@ -482,53 +446,71 @@ fn trapezoid_step(
     derivs: &mut Derivatives,
     scratch: &mut ScratchBuffers,
     dt: f64,
+    engine: &mut DerivEngine,
 ) -> f64 {
-    let m = formula.num_clauses();
-    let n = formula.num_vars;
+    let kernel = Kernel::best();
+    let max_xl = state.max_xl;
 
     // Stage 1: k1 at current state
-    compute_derivatives(formula, state, params, derivs);
-
-    let actual_dt = if dt < 0.0 {
-        adaptive_dt(&derivs.dv, params)
-    } else {
-        dt
-    };
+    engine.compute(formula, state, params, derivs);
+    let actual_dt = if dt < 0.0 { adaptive_dt(&derivs.dv, params) } else { dt };
 
     // Stage 2: k2 at Euler-predicted state
     let tmp = scratch.tmp_state.as_mut().unwrap();
-    set_tmp_state(
-        tmp, state, &derivs.dv, &derivs.c_m, &derivs.dx_l, actual_dt, params,
-    );
     let d2 = scratch.d2.as_mut().unwrap();
-    compute_derivatives(formula, tmp, params, d2);
+    copy_rates(tmp, state);
+    stage(tmp, state, derivs, actual_dt, params);
+    engine.compute(formula, tmp, params, d2);
 
     // Update: y += dt/2 * (k1 + k2)
     let half_dt = actual_dt * 0.5;
-    for i in 0..m {
-        state.x_l[i] =
-            (state.x_l[i] + half_dt * (derivs.dx_l[i] + d2.dx_l[i])).clamp(1.0, state.max_xl);
-    }
-    for i in 0..m {
-        let avg_cm = 0.5 * (derivs.c_m[i] + d2.c_m[i]);
-        state.x_s[i] = analytical_xs(
-            state.x_s[i],
-            avg_cm,
-            actual_dt,
-            params.beta,
-            params.epsilon,
-            params.gamma,
-        );
-    }
-    for i in 0..n {
-        state.v[i] = (state.v[i] + half_dt * (derivs.dv[i] + d2.dv[i])).clamp(-1.0, 1.0);
-    }
+    map(kernel, &mut tmp.x_l, [&state.x_l, &derivs.dx_l, &d2.dx_l], |[x, k1, k2]| {
+        (x + half_dt * (k1 + k2)).clamp(1.0, max_xl)
+    });
+    std::mem::swap(&mut state.x_l, &mut tmp.x_l);
+    let mean = &mut tmp.x_s;
+    map(kernel, mean, [&derivs.c_m, &d2.c_m], |[k1, k2]| 0.5 * (k1 + k2));
+    short_memory(params, actual_dt).update_in_place(kernel, &mut state.x_s, mean);
+    map(kernel, &mut tmp.v, [&state.v, &derivs.dv, &d2.dv], |[v, k1, k2]| {
+        (v + half_dt * (k1 + k2)).clamp(-1.0, 1.0)
+    });
+    std::mem::swap(&mut state.v, &mut tmp.v);
 
     // Use stage 2 c_m for solution checking
-    derivs.c_m.copy_from_slice(&d2.c_m);
+    std::mem::swap(&mut derivs.c_m, &mut d2.c_m);
 
     post_step(state, params, actual_dt);
     actual_dt
+}
+
+/// Stages 2 to 4 of RK4 from `state`, given k1 in `k1`. Leaves `tmp` free.
+fn rk4_stages<'a>(
+    formula: &Formula,
+    state: &DmmState,
+    params: &Params,
+    k1: &Derivatives,
+    scratch: &'a mut ScratchBuffers,
+    dt: f64,
+    engine: &mut DerivEngine,
+) -> (&'a mut DmmState, [&'a mut Derivatives; 3]) {
+    let ScratchBuffers { tmp_state: Some(tmp), d2: Some(d2), d3: Some(d3), d4: Some(d4) } = scratch else {
+        panic!("RK4 needs scratch buffers");
+    };
+    let half_dt = dt * 0.5;
+    copy_rates(tmp, state);
+    stage(tmp, state, k1, half_dt, params);
+    engine.compute(formula, tmp, params, d2);
+    stage(tmp, state, d2, half_dt, params);
+    engine.compute(formula, tmp, params, d3);
+    stage(tmp, state, d3, dt, params);
+    engine.compute(formula, tmp, params, d4);
+    (tmp, [d2, d3, d4])
+}
+
+/// The sum k1 + 2*k2 + 2*k3 + k4 of RK4.
+#[inline(always)]
+fn rk4_mix(k1: f64, k2: f64, k3: f64, k4: f64) -> f64 {
+    k1 + 2.0 * k2 + 2.0 * k3 + k4
 }
 
 /// RK4 (classical Runge-Kutta) — 4 derivative evaluations per step.
@@ -539,196 +521,43 @@ fn rk4_step(
     derivs: &mut Derivatives,
     scratch: &mut ScratchBuffers,
     dt: f64,
+    engine: &mut DerivEngine,
 ) -> f64 {
-    let m = formula.num_clauses();
-    let n = formula.num_vars;
+    let kernel = Kernel::best();
+    let max_xl = state.max_xl;
 
-    // Stage 1: k1 at current state
-    compute_derivatives(formula, state, params, derivs);
-
-    let actual_dt = if dt < 0.0 {
-        adaptive_dt(&derivs.dv, params)
-    } else {
-        dt
-    };
-
-    let half_dt = actual_dt * 0.5;
-    let tmp = scratch.tmp_state.as_mut().unwrap();
-
-    // Stage 2: k2 at y + dt/2 * k1
-    set_tmp_state(tmp, state, &derivs.dv, &derivs.c_m, &derivs.dx_l, half_dt, params);
-    let d2 = scratch.d2.as_mut().unwrap();
-    compute_derivatives(formula, tmp, params, d2);
-
-    // Stage 3: k3 at y + dt/2 * k2
-    set_tmp_state(tmp, state, &d2.dv, &d2.c_m, &d2.dx_l, half_dt, params);
-    let d3 = scratch.d3.as_mut().unwrap();
-    compute_derivatives(formula, tmp, params, d3);
-
-    // Stage 4: k4 at y + dt * k3
-    set_tmp_state(tmp, state, &d3.dv, &d3.c_m, &d3.dx_l, actual_dt, params);
-    let d4 = scratch.d4.as_mut().unwrap();
-    compute_derivatives(formula, tmp, params, d4);
+    engine.compute(formula, state, params, derivs);
+    let actual_dt = if dt < 0.0 { adaptive_dt(&derivs.dv, params) } else { dt };
+    let (tmp, [d2, d3, d4]) = rk4_stages(formula, state, params, derivs, scratch, actual_dt, engine);
 
     // Update: y += dt/6 * (k1 + 2*k2 + 2*k3 + k4)
     let dt_sixth = actual_dt / 6.0;
-    for i in 0..m {
-        let dx = derivs.dx_l[i] + 2.0 * d2.dx_l[i] + 2.0 * d3.dx_l[i] + d4.dx_l[i];
-        state.x_l[i] = (state.x_l[i] + dt_sixth * dx).clamp(1.0, state.max_xl);
-    }
-    for i in 0..m {
-        let avg_cm = (derivs.c_m[i] + 2.0 * d2.c_m[i] + 2.0 * d3.c_m[i] + d4.c_m[i]) / 6.0;
-        state.x_s[i] = analytical_xs(
-            state.x_s[i],
-            avg_cm,
-            actual_dt,
-            params.beta,
-            params.epsilon,
-            params.gamma,
-        );
-    }
-    for i in 0..n {
-        let dx = derivs.dv[i] + 2.0 * d2.dv[i] + 2.0 * d3.dv[i] + d4.dv[i];
-        state.v[i] = (state.v[i] + dt_sixth * dx).clamp(-1.0, 1.0);
-    }
+    let ks = [&state.x_l[..], &derivs.dx_l, &d2.dx_l, &d3.dx_l, &d4.dx_l];
+    map(kernel, &mut tmp.x_l, ks, |[x, k1, k2, k3, k4]| {
+        (x + dt_sixth * rk4_mix(k1, k2, k3, k4)).clamp(1.0, max_xl)
+    });
+    std::mem::swap(&mut state.x_l, &mut tmp.x_l);
+    let mean = &mut tmp.x_s;
+    let ks = [&derivs.c_m[..], &d2.c_m, &d3.c_m, &d4.c_m];
+    map(kernel, mean, ks, |[k1, k2, k3, k4]| rk4_mix(k1, k2, k3, k4) / 6.0);
+    short_memory(params, actual_dt).update_in_place(kernel, &mut state.x_s, mean);
+    rk4_voltages(state, tmp, [derivs, d2, d3, d4], dt_sixth);
 
-    derivs.c_m.copy_from_slice(&d4.c_m);
+    std::mem::swap(&mut derivs.c_m, &mut d4.c_m);
 
     post_step(state, params, actual_dt);
     actual_dt
 }
 
-// --- Engine-aware variants (same logic, pluggable derivative computation) ---
-
-fn euler_step_with_engine(
-    formula: &Formula,
-    state: &mut DmmState,
-    params: &Params,
-    derivs: &mut Derivatives,
-    dt: f64,
-    engine: &mut DerivEngine,
-) -> f64 {
-    engine.compute(formula, state, params, derivs);
-
-    let actual_dt = if dt < 0.0 {
-        adaptive_dt(&derivs.dv, params)
-    } else {
-        dt
-    };
-
-    crate::kernel::euler_update(crate::kernel::Kernel::best(), state, derivs, actual_dt);
-    post_step(state, params, actual_dt);
-    actual_dt
+fn rk4_voltages(state: &mut DmmState, tmp: &mut DmmState, k: [&Derivatives; 4], dt_sixth: f64) {
+    let ks = [&state.v[..], &k[0].dv, &k[1].dv, &k[2].dv, &k[3].dv];
+    map(Kernel::best(), &mut tmp.v, ks, |[v, k1, k2, k3, k4]| {
+        (v + dt_sixth * rk4_mix(k1, k2, k3, k4)).clamp(-1.0, 1.0)
+    });
+    std::mem::swap(&mut state.v, &mut tmp.v);
 }
 
-fn trapezoid_step_with_engine(
-    formula: &Formula,
-    state: &mut DmmState,
-    params: &Params,
-    derivs: &mut Derivatives,
-    scratch: &mut ScratchBuffers,
-    dt: f64,
-    engine: &mut DerivEngine,
-) -> f64 {
-    let m = formula.num_clauses();
-    let n = formula.num_vars;
-
-    engine.compute(formula, state, params, derivs);
-    let actual_dt = if dt < 0.0 {
-        adaptive_dt(&derivs.dv, params)
-    } else {
-        dt
-    };
-
-    let tmp = scratch.tmp_state.as_mut().unwrap();
-    set_tmp_state(tmp, state, &derivs.dv, &derivs.c_m, &derivs.dx_l, actual_dt, params);
-    let d2 = scratch.d2.as_mut().unwrap();
-    engine.compute(formula, tmp, params, d2);
-
-    let half_dt = actual_dt * 0.5;
-    for i in 0..m {
-        state.x_l[i] =
-            (state.x_l[i] + half_dt * (derivs.dx_l[i] + d2.dx_l[i])).clamp(1.0, state.max_xl);
-    }
-    for i in 0..m {
-        let avg_cm = 0.5 * (derivs.c_m[i] + d2.c_m[i]);
-        state.x_s[i] = analytical_xs(
-            state.x_s[i],
-            avg_cm,
-            actual_dt,
-            params.beta,
-            params.epsilon,
-            params.gamma,
-        );
-    }
-    for i in 0..n {
-        state.v[i] = (state.v[i] + half_dt * (derivs.dv[i] + d2.dv[i])).clamp(-1.0, 1.0);
-    }
-    derivs.c_m.copy_from_slice(&d2.c_m);
-    post_step(state, params, actual_dt);
-    actual_dt
-}
-
-fn rk4_step_with_engine(
-    formula: &Formula,
-    state: &mut DmmState,
-    params: &Params,
-    derivs: &mut Derivatives,
-    scratch: &mut ScratchBuffers,
-    dt: f64,
-    engine: &mut DerivEngine,
-) -> f64 {
-    let m = formula.num_clauses();
-    let n = formula.num_vars;
-
-    engine.compute(formula, state, params, derivs);
-    let actual_dt = if dt < 0.0 {
-        adaptive_dt(&derivs.dv, params)
-    } else {
-        dt
-    };
-
-    let half_dt = actual_dt * 0.5;
-    let tmp = scratch.tmp_state.as_mut().unwrap();
-
-    set_tmp_state(tmp, state, &derivs.dv, &derivs.c_m, &derivs.dx_l, half_dt, params);
-    let d2 = scratch.d2.as_mut().unwrap();
-    engine.compute(formula, tmp, params, d2);
-
-    set_tmp_state(tmp, state, &d2.dv, &d2.c_m, &d2.dx_l, half_dt, params);
-    let d3 = scratch.d3.as_mut().unwrap();
-    engine.compute(formula, tmp, params, d3);
-
-    set_tmp_state(tmp, state, &d3.dv, &d3.c_m, &d3.dx_l, actual_dt, params);
-    let d4 = scratch.d4.as_mut().unwrap();
-    engine.compute(formula, tmp, params, d4);
-
-    let dt_sixth = actual_dt / 6.0;
-    for i in 0..m {
-        let dx = derivs.dx_l[i] + 2.0 * d2.dx_l[i] + 2.0 * d3.dx_l[i] + d4.dx_l[i];
-        state.x_l[i] = (state.x_l[i] + dt_sixth * dx).clamp(1.0, state.max_xl);
-    }
-    for i in 0..m {
-        let avg_cm = (derivs.c_m[i] + 2.0 * d2.c_m[i] + 2.0 * d3.c_m[i] + d4.c_m[i]) / 6.0;
-        state.x_s[i] = analytical_xs(
-            state.x_s[i],
-            avg_cm,
-            actual_dt,
-            params.beta,
-            params.epsilon,
-            params.gamma,
-        );
-    }
-    for i in 0..n {
-        let dx = derivs.dv[i] + 2.0 * d2.dv[i] + 2.0 * d3.dv[i] + d4.dv[i];
-        state.v[i] = (state.v[i] + dt_sixth * dx).clamp(-1.0, 1.0);
-    }
-    derivs.c_m.copy_from_slice(&d4.c_m);
-    post_step(state, params, actual_dt);
-    actual_dt
-}
-
-/// BS3 single step without FSAL/PI (fallback for integration_step interface).
+/// BS3 single step without FSAL/PI (fallback for the `integration_step` interface).
 fn bs3_step(
     formula: &Formula,
     state: &mut DmmState,
@@ -736,154 +565,42 @@ fn bs3_step(
     derivs: &mut Derivatives,
     scratch: &mut ScratchBuffers,
     dt: f64,
-) -> f64 {
-    let m = formula.num_clauses();
-    let n = formula.num_vars;
-
-    compute_derivatives(formula, state, params, derivs);
-    let actual_dt = if dt < 0.0 {
-        adaptive_dt(&derivs.dv, params)
-    } else {
-        dt
-    };
-
-    let tmp = scratch.tmp_state.as_mut().unwrap();
-
-    // Stage 2: k2 at y + dt/2 * k1
-    let half_dt = actual_dt * 0.5;
-    set_tmp_state(tmp, state, &derivs.dv, &derivs.c_m, &derivs.dx_l, half_dt, params);
-    let d2 = scratch.d2.as_mut().unwrap();
-    compute_derivatives(formula, tmp, params, d2);
-
-    // Stage 3: k3 at y + 3/4*dt * k2
-    let three_quarter_dt = actual_dt * 0.75;
-    set_tmp_v_only(tmp, state, &d2.dv, three_quarter_dt);
-    for i in 0..m {
-        tmp.x_s[i] =
-            analytical_xs(state.x_s[i], d2.c_m[i], three_quarter_dt, params.beta, params.epsilon, params.gamma);
-    }
-    for i in 0..m {
-        tmp.x_l[i] = (state.x_l[i] + three_quarter_dt * d2.dx_l[i]).clamp(1.0, state.max_xl);
-    }
-    let d3 = scratch.d3.as_mut().unwrap();
-    compute_derivatives(formula, tmp, params, d3);
-
-    // 3rd-order update: y += dt * (2/9*k1 + 1/3*k2 + 4/9*k3)
-    let c1 = 2.0 / 9.0;
-    let c2 = 1.0 / 3.0;
-    let c3 = 4.0 / 9.0;
-
-    for i in 0..m {
-        let dx = c1 * derivs.dx_l[i] + c2 * d2.dx_l[i] + c3 * d3.dx_l[i];
-        state.x_l[i] = (state.x_l[i] + actual_dt * dx).clamp(1.0, state.max_xl);
-    }
-    for i in 0..m {
-        let avg_cm = c1 * derivs.c_m[i] + c2 * d2.c_m[i] + c3 * d3.c_m[i];
-        state.x_s[i] = analytical_xs(
-            state.x_s[i], avg_cm, actual_dt, params.beta, params.epsilon, params.gamma,
-        );
-    }
-    for i in 0..n {
-        let dx = c1 * derivs.dv[i] + c2 * d2.dv[i] + c3 * d3.dv[i];
-        state.v[i] = (state.v[i] + actual_dt * dx).clamp(-1.0, 1.0);
-    }
-
-    derivs.c_m.copy_from_slice(&d3.c_m);
-    post_step(state, params, actual_dt);
-    actual_dt
-}
-
-/// BS3 single step with engine (fallback for integration_step_with_engine interface).
-fn bs3_step_with_engine(
-    formula: &Formula,
-    state: &mut DmmState,
-    params: &Params,
-    derivs: &mut Derivatives,
-    scratch: &mut ScratchBuffers,
-    dt: f64,
     engine: &mut DerivEngine,
 ) -> f64 {
-    let m = formula.num_clauses();
-    let n = formula.num_vars;
-
     engine.compute(formula, state, params, derivs);
-    let actual_dt = if dt < 0.0 {
-        adaptive_dt(&derivs.dv, params)
-    } else {
-        dt
+    let actual_dt = if dt < 0.0 { adaptive_dt(&derivs.dv, params) } else { dt };
+    let ScratchBuffers { tmp_state: Some(tmp), d2: Some(d2), d3: Some(d3), d4: Some(d4) } = scratch else {
+        panic!("BS3 needs scratch buffers");
     };
-
-    let tmp = scratch.tmp_state.as_mut().unwrap();
-
-    let half_dt = actual_dt * 0.5;
-    set_tmp_state(tmp, state, &derivs.dv, &derivs.c_m, &derivs.dx_l, half_dt, params);
-    let d2 = scratch.d2.as_mut().unwrap();
-    engine.compute(formula, tmp, params, d2);
-
-    let three_quarter_dt = actual_dt * 0.75;
-    set_tmp_v_only(tmp, state, &d2.dv, three_quarter_dt);
-    for i in 0..m {
-        tmp.x_s[i] =
-            analytical_xs(state.x_s[i], d2.c_m[i], three_quarter_dt, params.beta, params.epsilon, params.gamma);
-    }
-    for i in 0..m {
-        tmp.x_l[i] = (state.x_l[i] + three_quarter_dt * d2.dx_l[i]).clamp(1.0, state.max_xl);
-    }
-    let d3 = scratch.d3.as_mut().unwrap();
-    engine.compute(formula, tmp, params, d3);
-
-    let c1 = 2.0 / 9.0;
-    let c2 = 1.0 / 3.0;
-    let c3 = 4.0 / 9.0;
-
-    for i in 0..m {
-        let dx = c1 * derivs.dx_l[i] + c2 * d2.dx_l[i] + c3 * d3.dx_l[i];
-        state.x_l[i] = (state.x_l[i] + actual_dt * dx).clamp(1.0, state.max_xl);
-    }
-    for i in 0..m {
-        let avg_cm = c1 * derivs.c_m[i] + c2 * d2.c_m[i] + c3 * d3.c_m[i];
-        state.x_s[i] = analytical_xs(
-            state.x_s[i], avg_cm, actual_dt, params.beta, params.epsilon, params.gamma,
-        );
-    }
-    for i in 0..n {
-        let dx = c1 * derivs.dv[i] + c2 * d2.dv[i] + c3 * d3.dv[i];
-        state.v[i] = (state.v[i] + actual_dt * dx).clamp(-1.0, 1.0);
-    }
-
-    derivs.c_m.copy_from_slice(&d3.c_m);
+    bs3_advance(formula, state, params, derivs, tmp, d2, d3, &mut d4.c_m, actual_dt, engine);
+    std::mem::swap(&mut derivs.c_m, &mut d3.c_m);
     post_step(state, params, actual_dt);
     actual_dt
 }
 
-/// Compute all C_m values from current voltages (batch version of clause_constraint).
-#[inline]
-fn compute_all_cm(formula: &Formula, v: &[f64], c_m: &mut [f64]) {
-    for m in 0..formula.num_clauses() {
-        c_m[m] = clause_constraint(formula, m, v);
-    }
-}
-
-/// Update memories (x_s analytically, x_l linearly) for a half-step with frozen C_m.
-#[inline]
-fn memory_half_step(state: &mut DmmState, c_m: &[f64], half_dt: f64, params: &Params) {
-    let m = c_m.len();
-    for i in 0..m {
-        state.x_s[i] = analytical_xs(
-            state.x_s[i], c_m[i], half_dt, params.beta, params.epsilon, params.gamma,
-        );
-    }
-    for i in 0..m {
-        let dx_l = state.alpha_m[i] * (c_m[i] - params.delta);
-        state.x_l[i] = (state.x_l[i] + dx_l * half_dt).clamp(1.0, state.max_xl);
-    }
+/// Update memories (x_s by its exact solution, x_l linearly) for a half-step with frozen C_m.
+/// `spare` is work space, one entry per clause.
+fn memory_half_step(
+    state: &mut DmmState,
+    spare: &mut Vec<f64>,
+    c_m: &[f64],
+    half_dt: f64,
+    params: &Params,
+) {
+    let kernel = Kernel::best();
+    let (delta, max_xl) = (params.delta, state.max_xl);
+    short_memory(params, half_dt).update_in_place(kernel, &mut state.x_s, c_m);
+    map(kernel, spare, [&state.x_l, &state.alpha_m, c_m], |[x, alpha, c]| {
+        (x + alpha * (c - delta) * half_dt).clamp(1.0, max_xl)
+    });
+    std::mem::swap(&mut state.x_l, spare);
 }
 
 /// Strang splitting step: half-memory → full-voltage(RK4) → half-memory.
 ///
-/// 1. Compute C_m from current v
-/// 2. Half-step: update x_s (analytical) and x_l (linear) with frozen C_m
-/// 3. Full-step: compute full derivatives with updated memories, advance v using RK4
+/// 1. Compute C_m and the derivatives, which set dt
+/// 2. Half-step: update x_s (exactly) and x_l (linearly) with frozen C_m
+/// 3. Full-step: recompute derivatives with updated memories, advance v using RK4
 /// 4. Recompute C_m from new v
 /// 5. Half-step: update x_s and x_l again with new C_m
 fn strang_step(
@@ -893,113 +610,21 @@ fn strang_step(
     derivs: &mut Derivatives,
     scratch: &mut ScratchBuffers,
     dt: f64,
-) -> f64 {
-    let n = formula.num_vars;
-
-    // Step 1: Compute C_m from current state
-    compute_all_cm(formula, &state.v, &mut derivs.c_m);
-
-    // Determine adaptive dt from a quick derivative evaluation (voltage part only matters)
-    compute_derivatives(formula, state, params, derivs);
-    let actual_dt = if dt < 0.0 {
-        adaptive_dt(&derivs.dv, params)
-    } else {
-        dt
-    };
-    let half_dt = actual_dt * 0.5;
-
-    // Step 2: Half-step memories with frozen C_m
-    memory_half_step(state, &derivs.c_m, half_dt, params);
-
-    // Step 3: Full-step voltages using RK4 with updated memories
-    // Recompute derivatives with updated x_s, x_l
-    compute_derivatives(formula, state, params, derivs);
-    // We already have k1 in derivs. Now do RK4 stages for voltage only.
-    let tmp = scratch.tmp_state.as_mut().unwrap();
-
-    // Stage 2: k2 at y + dt/2 * k1 (voltage only — memories are already updated)
-    set_tmp_state(tmp, state, &derivs.dv, &derivs.c_m, &derivs.dx_l, half_dt, params);
-    let d2 = scratch.d2.as_mut().unwrap();
-    compute_derivatives(formula, tmp, params, d2);
-
-    // Stage 3: k3 at y + dt/2 * k2
-    set_tmp_state(tmp, state, &d2.dv, &d2.c_m, &d2.dx_l, half_dt, params);
-    let d3 = scratch.d3.as_mut().unwrap();
-    compute_derivatives(formula, tmp, params, d3);
-
-    // Stage 4: k4 at y + dt * k3
-    set_tmp_state(tmp, state, &d3.dv, &d3.c_m, &d3.dx_l, actual_dt, params);
-    let d4 = scratch.d4.as_mut().unwrap();
-    compute_derivatives(formula, tmp, params, d4);
-
-    // RK4 voltage update only
-    let dt_sixth = actual_dt / 6.0;
-    for i in 0..n {
-        let dx = derivs.dv[i] + 2.0 * d2.dv[i] + 2.0 * d3.dv[i] + d4.dv[i];
-        state.v[i] = (state.v[i] + dt_sixth * dx).clamp(-1.0, 1.0);
-    }
-
-    // Step 4: Recompute C_m from new voltages
-    compute_all_cm(formula, &state.v, &mut derivs.c_m);
-
-    // Step 5: Half-step memories with new C_m
-    memory_half_step(state, &derivs.c_m, half_dt, params);
-
-    post_step(state, params, actual_dt);
-    actual_dt
-}
-
-/// Strang splitting step with pluggable derivative engine.
-fn strang_step_with_engine(
-    formula: &Formula,
-    state: &mut DmmState,
-    params: &Params,
-    derivs: &mut Derivatives,
-    scratch: &mut ScratchBuffers,
-    dt: f64,
     engine: &mut DerivEngine,
 ) -> f64 {
-    let n = formula.num_vars;
-
-    // Step 1: Compute C_m and derivatives
     engine.compute(formula, state, params, derivs);
-    let actual_dt = if dt < 0.0 {
-        adaptive_dt(&derivs.dv, params)
-    } else {
-        dt
-    };
+    let actual_dt = if dt < 0.0 { adaptive_dt(&derivs.dv, params) } else { dt };
     let half_dt = actual_dt * 0.5;
 
-    // Step 2: Half-step memories with frozen C_m
-    memory_half_step(state, &derivs.c_m, half_dt, params);
+    let spare = &mut scratch.tmp_state.as_mut().unwrap().x_l;
+    memory_half_step(state, spare, &derivs.c_m, half_dt, params);
 
-    // Step 3: Full-step voltages using RK4 with updated memories
     engine.compute(formula, state, params, derivs);
-    let tmp = scratch.tmp_state.as_mut().unwrap();
+    let (tmp, [d2, d3, d4]) = rk4_stages(formula, state, params, derivs, scratch, actual_dt, engine);
+    rk4_voltages(state, tmp, [derivs, d2, d3, d4], actual_dt / 6.0);
 
-    set_tmp_state(tmp, state, &derivs.dv, &derivs.c_m, &derivs.dx_l, half_dt, params);
-    let d2 = scratch.d2.as_mut().unwrap();
-    engine.compute(formula, tmp, params, d2);
-
-    set_tmp_state(tmp, state, &d2.dv, &d2.c_m, &d2.dx_l, half_dt, params);
-    let d3 = scratch.d3.as_mut().unwrap();
-    engine.compute(formula, tmp, params, d3);
-
-    set_tmp_state(tmp, state, &d3.dv, &d3.c_m, &d3.dx_l, actual_dt, params);
-    let d4 = scratch.d4.as_mut().unwrap();
-    engine.compute(formula, tmp, params, d4);
-
-    let dt_sixth = actual_dt / 6.0;
-    for i in 0..n {
-        let dx = derivs.dv[i] + 2.0 * d2.dv[i] + 2.0 * d3.dv[i] + d4.dv[i];
-        state.v[i] = (state.v[i] + dt_sixth * dx).clamp(-1.0, 1.0);
-    }
-
-    // Step 4: Recompute C_m from new voltages
-    compute_all_cm(formula, &state.v, &mut derivs.c_m);
-
-    // Step 5: Half-step memories with new C_m
-    memory_half_step(state, &derivs.c_m, half_dt, params);
+    clause_constraints(Kernel::best(), formula, &state.v, &mut derivs.c_m);
+    memory_half_step(state, &mut tmp.x_l, &derivs.c_m, half_dt, params);
 
     post_step(state, params, actual_dt);
     actual_dt
@@ -1050,7 +675,7 @@ mod tests {
     }
 
     /// On the 189 fla-barthel and fla-komb competition puzzles the linear update
-    /// solves in about 7 and 2 times fewer steps than `analytical_xs`.
+    /// solves in about 7 and 2 times fewer steps than the exact one.
     #[test]
     fn euler_updates_short_memory_linearly() {
         let f = test_formula();
@@ -1082,7 +707,7 @@ mod tests {
         let p = Params::default();
         // (x_s, C_m, dt): growth and decay, staying strictly inside [0, 1].
         for (x0, c_m, dt) in [(0.3, 0.5, 0.05), (0.6, 0.1, 0.1), (0.0, 0.9, 0.2), (0.9, 0.0, 0.1)] {
-            let exact = analytical_xs(x0, c_m, dt, p.beta, p.epsilon, p.gamma);
+            let exact = short_memory(&p, dt).one(x0, c_m);
             assert!(exact > 0.0 && exact < 1.0);
             let error = |steps: usize| {
                 let h = dt / steps as f64;
@@ -1098,9 +723,9 @@ mod tests {
             assert!(error(100_000) < 1e-5);
         }
         // Past the bounds the result is clamped.
-        assert_eq!(analytical_xs(0.9, 1.0, 10.0, p.beta, p.epsilon, p.gamma), 1.0);
-        assert_eq!(analytical_xs(0.1, 0.0, 10.0, p.beta, p.epsilon, p.gamma), 0.0);
-        assert_eq!(analytical_xs(0.5, 1.0, 1024.0, p.beta, p.epsilon, p.gamma), 1.0);
+        assert_eq!(short_memory(&p, 10.0).one(0.9, 1.0), 1.0);
+        assert_eq!(short_memory(&p, 10.0).one(0.1, 0.0), 0.0);
+        assert_eq!(short_memory(&p, 1024.0).one(0.5, 1.0), 1.0);
     }
 
     #[test]
