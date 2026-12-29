@@ -1,5 +1,5 @@
 //! The exact short-memory update, `(x_s + ε)·exp(β(C_m - γ)·dt) - ε`, for eight
-//! (AVX-512) or four (AVX2) clauses at once.
+//! (AVX-512), four (AVX2) or two (NEON) clauses at once.
 //!
 //! Every integration method except Euler uses it once per clause and stage, and
 //! one call of `exp` per clause took over half of each step.

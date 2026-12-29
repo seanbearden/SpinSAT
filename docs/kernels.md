@@ -1,12 +1,13 @@
 # The derivative kernels
 
 A solve spends over 90% of its time computing the right-hand side of the
-equations of motion (`compute_derivatives`). `src/kernel.rs` holds three
+equations of motion (`compute_derivatives`). `src/kernel.rs` holds four
 versions of that computation and picks one when the solver starts:
 
 | Kernel | Needs | Clauses at once |
 |--------|-------|-----------------|
 | `scalar` | nothing (any CPU, any architecture) | 1 |
+| `neon` | 64-bit ARM (`src/kernel/neon.rs`) | 2 |
 | `avx2` | x86-64 with AVX2 | 4 |
 | `avx512` | x86-64 with AVX-512F | 8 |
 
@@ -131,6 +132,21 @@ voltages within [-1, 1] and no clause skipping, else the plain code runs.
 Ordinary 3-SAT profits as well, because the solver's preprocessing leaves some
 clauses of other widths, which used to break up the runs.
 
+### ARM
+
+`neon` is the lean and padded blocks for two clauses at once, for every 64-bit
+ARM CPU: a Raspberry Pi 5, an Apple-silicon Mac, an ARM server. It has no other
+blocks. With clause skipping, voltages outside [-1, 1] or
+`SPINSAT_SUMS=variable` it runs the scalar code. ARM has no gather, so there is
+one way to read voltages and `SPINSAT_READS` does nothing.
+
+The exact memory update has a NEON version too. glibc on ARM rounds x to a
+multiple of ln 2 / 128 with a dedicated instruction, and the fused version here
+does the same. On macOS the library's `exp` is another algorithm; where neither
+version matches it, the update calls `exp` one clause at a time as before.
+
+The fast kernel has no NEON version; `--fast-kernel` runs its portable code.
+
 ### Two ways to read the voltages
 
 A block of eight clauses needs eight voltages from eight places in memory. The
@@ -235,6 +251,14 @@ missing guard), the tests catch all 22; one was missed until a test was fixed.
 A deliberate change of rounding in any kernel (a fused multiply-add, a
 regrouped product, `g + h` added before the running sum) fails these tests.
 
+CI also runs the tests on an ARM machine (job `arm`), the only place where
+`neon` is tested. To test it on an x86 machine, use an emulator: set the target
+`aarch64-unknown-linux-gnu`, its cross compiler as linker, and
+`qemu-aarch64 -L /usr/aarch64-linux-gnu` as runner. Tests that start the solver
+as a second program fail there. Of 45 errors planted in the NEON code, the
+tests catch 43. The other two concern a number exactly halfway between two
+integers, or within its last bit of that, in the exponential.
+
 GitHub's runners decide which kernels CI can run. A machine without AVX-512
 tests only `scalar` and `avx2` (and, of the fast kernel, the portable and
 AVX2 versions).
@@ -243,7 +267,7 @@ AVX2 versions).
 
 | Environment variable | Values | Effect |
 |----------------------|--------|--------|
-| `SPINSAT_KERNEL` | `scalar`, `avx2`, `avx512` | Use this kernel if the CPU supports it (otherwise the best available). With `--fast-kernel` it picks the fast kernel's version the same way (`scalar` = portable). |
+| `SPINSAT_KERNEL` | `scalar`, `neon`, `avx2`, `avx512` | Use this kernel if the CPU supports it (otherwise the best available). With `--fast-kernel` it picks the fast kernel's version the same way (`scalar` = portable). |
 | `SPINSAT_SUMS` | `clause`, `variable` | Force the way sums are formed. |
 | `SPINSAT_READS` | `gather`, `loads` | Force the way voltages are read, in the default and the fast kernel. |
 
@@ -574,6 +598,34 @@ AVX2:
 
 Program and rows: `tools/padded-blocks/`.
 
+### NEON
+
+Machine: an ARM Neoverse N2 (GitHub's standard ARM runner, 4 virtual CPUs),
+2026-12-29. The `scalar` and `neon` kernels of one binary run whole solves in
+turn, 11 turns, without preprocessing; `scalar` is what ARM ran before. Each
+cell is the median of scalar/neon CPU time, and in brackets the time per step
+with NEON in microseconds. The quartiles are within 0.02 of the median up to
+8,000 variables, and within 0.08 at 50,000.
+
+| Formula, variables | Euler | Trapezoid | RK4 | BS3 | Strang |
+|---|---|---|---|---|---|
+| 3-SAT, 500 | 1.58x (18) | 1.61x (49) | 1.60x (100) | 1.60x (76) | 1.66x (123) |
+| 3-SAT, 2,000 | 1.58x (73) | 1.61x (199) | 1.60x (407) | 1.60x (309) | 1.66x (501) |
+| 3-SAT, 8,000 | 1.44x (344) | 1.50x (900) | 1.49x (1,826) | 1.49x (1,432) | 1.55x (2,260) |
+| 3-SAT, 50,000 | 1.12x (4,176) | 1.21x (9,778) | 1.22x (20,203) | 1.20x (17,091) | 1.21x (25,607) |
+| 5-SAT, 400 | 2.15x (120) | 2.09x (284) | 2.07x (574) | 2.07x (434) | 2.07x (732) |
+| 7-SAT, 150 | 2.02x (237) | 1.98x (539) | 1.96x (1,083) | 1.96x (829) | 1.95x (1,395) |
+| 2 to 4 literals, 2,000 | 1.39x (81) | 1.44x (198) | 1.42x (404) | 1.43x (307) | 1.44x (508) |
+
+* All 385 pairs of runs gave the same output, steps and final numbers.
+* At 50,000 variables the time goes into waiting for memory, which a wider
+  instruction does not shorten.
+* **Not timed on a Raspberry Pi 5 or a Mac.** The Pi 5's Cortex-A76 is an older
+  and smaller core, so its gain can differ. To measure it there:
+  `python3 tools/neon/compare_kernels.py target/release/spinsat scalar neon`.
+
+Program and rows: `tools/neon/`.
+
 The comparisons with the fast kernel below were made before free blocks, plain
 loads and lean blocks. Its lead over the default kernel is much smaller now.
 On the Ice Lake machine it is about level at 500 variables, up to 1.2 times
@@ -582,8 +634,7 @@ set. The two kernels did not take turns there, so those are rough.
 
 ## What is not done
 
-* **ARM.** A Raspberry Pi or an Apple-silicon Mac runs the `scalar` kernel.
-  A NEON kernel (two clauses at once) is possible under the same rule.
+* **A NEON version of the fast kernel.**
 * **A fast kernel for the other methods, for `--ser`, for
   `--activity-threshold` and for the sparse engine.** The fast kernel below
   covers plain Euler only.

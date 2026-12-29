@@ -1,8 +1,9 @@
 //! The right-hand side of the equations of motion (Eqs. 2-6), written for speed.
 //!
-//! A solve spends over 90% of its time here, so this file has three versions of
-//! the same computation: portable scalar code, AVX2 (four clauses at a time) and
-//! AVX-512 (eight at a time). The version is picked once, at run time, from what
+//! A solve spends over 90% of its time here, so there are four versions of
+//! the same computation: portable scalar code, AVX2 (four clauses at a time),
+//! AVX-512 (eight at a time) and, in `kernel/neon.rs`, NEON for 64-bit ARM (two
+//! at a time). The version is picked once, at run time, from what
 //! the CPU supports.
 //!
 //! **Every version returns the same bits.** The paper's measurements and the
@@ -37,7 +38,8 @@
 //! The wide kernels have two versions of a block. The lean one (`lean8`,
 //! `lean4`) does the same arithmetic in fewer instructions. It needs voltages
 //! within [-1, 1], which the integrators guarantee, no clause skipping and
-//! `ByClause`; in all other cases the plain one runs.
+//! `ByClause`; in all other cases the plain one runs. NEON has only the lean one,
+//! and falls back to the scalar code.
 //!
 //! `tests/bit_identical.rs` checks all of this against a copy of the original
 //! loop, on every kernel the machine can run.
