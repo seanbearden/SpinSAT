@@ -1,0 +1,44 @@
+Architecture:                            aarch64
+CPU(s):                                  4
+Vendor ID:                               ARM
+Model name:                              Neoverse-N2
+L1d cache:                               256 KiB (4 instances)
+L2 cache:                                4 MiB (4 instances)
+L3 cache:                                128 MiB (1 instance)
+
+scalar / neon: median [quartiles], CPU time of neon per step
+3-SAT               500 euler      1.58 [1.57-1.58]      18.4 us
+3-SAT               500 trapezoid  1.61 [1.61-1.62]      49.0 us
+3-SAT               500 rk4        1.60 [1.59-1.61]     100.1 us
+3-SAT               500 bs3        1.60 [1.59-1.60]      75.7 us
+3-SAT               500 strang     1.66 [1.65-1.66]     123.4 us
+3-SAT              2000 euler      1.58 [1.58-1.59]      73.3 us
+3-SAT              2000 trapezoid  1.61 [1.60-1.61]     199.1 us
+3-SAT              2000 rk4        1.60 [1.60-1.61]     406.9 us
+3-SAT              2000 bs3        1.60 [1.59-1.61]     309.1 us
+3-SAT              2000 strang     1.66 [1.65-1.66]     500.8 us
+3-SAT              8000 euler      1.44 [1.44-1.46]     343.8 us
+3-SAT              8000 trapezoid  1.50 [1.49-1.51]     900.3 us
+3-SAT              8000 rk4        1.49 [1.48-1.50]    1825.8 us
+3-SAT              8000 bs3        1.49 [1.47-1.49]    1432.2 us
+3-SAT              8000 strang     1.55 [1.54-1.55]    2259.9 us
+3-SAT             50000 euler      1.12 [1.06-1.20]    4175.5 us
+3-SAT             50000 trapezoid  1.21 [1.18-1.27]    9777.6 us
+3-SAT             50000 rk4        1.22 [1.21-1.25]   20202.8 us
+3-SAT             50000 bs3        1.20 [1.18-1.24]   17090.8 us
+3-SAT             50000 strang     1.21 [1.17-1.25]   25606.8 us
+5-SAT               400 euler      2.15 [2.15-2.16]     120.1 us
+5-SAT               400 trapezoid  2.09 [2.08-2.10]     283.9 us
+5-SAT               400 rk4        2.07 [2.06-2.07]     574.0 us
+5-SAT               400 bs3        2.07 [2.06-2.08]     434.4 us
+5-SAT               400 strang     2.07 [2.05-2.07]     731.9 us
+7-SAT               150 euler      2.02 [2.01-2.02]     236.6 us
+7-SAT               150 trapezoid  1.98 [1.97-1.99]     538.7 us
+7-SAT               150 rk4        1.96 [1.95-1.97]    1083.2 us
+7-SAT               150 bs3        1.96 [1.95-1.97]     828.8 us
+7-SAT               150 strang     1.95 [1.94-1.96]    1395.0 us
+2 to 4 literals    2000 euler      1.39 [1.39-1.40]      80.8 us
+2 to 4 literals    2000 trapezoid  1.44 [1.44-1.45]     197.7 us
+2 to 4 literals    2000 rk4        1.42 [1.41-1.42]     403.5 us
+2 to 4 literals    2000 bs3        1.43 [1.42-1.43]     306.8 us
+2 to 4 literals    2000 strang     1.44 [1.44-1.45]     508.3 us

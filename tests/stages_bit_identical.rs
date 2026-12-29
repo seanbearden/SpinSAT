@@ -598,8 +598,8 @@ fn every_method_follows_the_original_on_every_kernel() {
     let mut children = Vec::new();
     for kernel in Kernel::available() {
         for reads in ["gather", "loads"] {
-            if kernel == Kernel::Scalar && reads == "loads" {
-                continue; // the scalar kernel has only one way
+            if matches!(kernel, Kernel::Scalar | Kernel::Neon) && reads == "loads" {
+                continue; // these kernels have only one way
             }
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "every_method_follows_the_original_on_every_kernel"])
