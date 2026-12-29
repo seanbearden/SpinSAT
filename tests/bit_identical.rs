@@ -259,6 +259,70 @@ fn one_repeat_per_block(n: usize, seed: u64) -> Vec<Vec<i32>> {
     clauses
 }
 
+/// `count` clauses of distinct variables, each as wide as one of `widths`.
+fn of_widths(n: usize, count: usize, widths: &[usize], seed: u64) -> Vec<Vec<i32>> {
+    let mut rng = Rng(seed);
+    (0..count)
+        .map(|_| {
+            let width = widths[rng.below(widths.len())];
+            let mut vars: Vec<i32> = Vec::with_capacity(width);
+            while vars.len() < width {
+                let v = rng.below(n) as i32 + 1;
+                if !vars.contains(&v) {
+                    vars.push(v);
+                }
+            }
+            vars.iter().map(|&v| if rng.below(2) == 1 { v } else { -v }).collect()
+        })
+        .collect()
+}
+
+/// Clauses of 1 to 6 literals drawn without a look at the earlier ones.
+fn repeating(n: usize, count: usize, seed: u64) -> Vec<Vec<i32>> {
+    let mut rng = Rng(seed);
+    let mut clauses: Vec<Vec<i32>> = Vec::new();
+    for _ in 0..count {
+        let width = 1 + rng.below(6);
+        clauses.push(of_widths(n, width, &[1], rng.next()).concat());
+    }
+    // One clause in eight names its first variable again, with either sign.
+    for (i, c) in clauses.iter_mut().enumerate().filter(|(i, _)| i % 8 == 3) {
+        c.push(if i % 16 == 3 { c[0] } else { -c[0] });
+    }
+    clauses
+}
+
+/// Blocks of eight clauses of 2 to 5 literals that share no variable, except
+/// for one pair of places, which is another one in each block; then as many
+/// that share none.
+fn one_repeat_per_mixed_block(n: usize, seed: u64) -> Vec<Vec<i32>> {
+    let mut rng = Rng(seed);
+    let widths = [4, 2, 5, 3, 2, 5, 4, 3];
+    let owner: Vec<usize> = (0..8).flat_map(|k| vec![k; widths[k]]).collect();
+    let mut repeats = Vec::new();
+    for to in 0..owner.len() {
+        for from in 0..to {
+            if owner[from] != owner[to] {
+                repeats.push(Some((from, to)));
+            }
+        }
+    }
+    repeats.extend(vec![None; repeats.len()]);
+    let mut clauses = Vec::new();
+    for repeat in repeats {
+        let mut vars = of_widths(n, 1, &[owner.len()], rng.next()).remove(0);
+        if let Some((from, to)) = repeat {
+            vars[to] = vars[from].abs() * vars[to].signum();
+        }
+        let mut rest = &vars[..];
+        for width in widths {
+            clauses.push(rest[..width].to_vec());
+            rest = &rest[width..];
+        }
+    }
+    clauses
+}
+
 fn bits(xs: &[f64]) -> Vec<u64> {
     xs.iter().map(|x| x.to_bits()).collect()
 }
@@ -351,9 +415,25 @@ fn every_kernel_matches_the_original_loop_on_random_states() {
         (400, planted3(400, 1720, 7)),
         (300, awkward(300, 8)),
         (90, one_repeat_per_block(90, 9)),
+        (60, one_repeat_per_mixed_block(60, 10)),
+        // Clauses of other widths, crowded and mostly apart.
+        (12, of_widths(12, 150, &[2, 3], 11)),
+        (30, of_widths(30, 203, &[1, 2, 3, 4, 5, 6, 7], 12)),
+        (900, of_widths(900, 400, &[2, 3, 4, 5], 13)),
+        // Half of the places in a block empty, or a little more or less.
+        (500, of_widths(500, 400, &[2, 2, 2, 2, 2, 2, 2, 5, 6], 14)),
+        // A variable twice or more in one clause, in most blocks and in few.
+        (6, repeating(6, 300, 17)),
+        (300, repeating(300, 300, 18)),
+        // An empty clause among short ones.
+        (20, (0..90).map(|i| if i % 13 == 5 { vec![] } else { vec![i % 20 + 1, -((i + 3) % 20 + 1)] }).collect()),
+        // At and just above the widest clause that a block takes.
+        (80, of_widths(80, 90, &[31, 32], 15)),
+        (80, of_widths(80, 90, &[32, 32, 32, 32, 32, 32, 33], 16)),
     ];
+    let one_width = (1..=12).map(|k| (100, of_widths(100, 8 * 12 + k, &[k], 20 + k as u64)));
     let mut rng = Rng(99);
-    for (n, clauses) in formulas {
+    for (n, clauses) in formulas.into_iter().chain(one_width) {
         let formula = Formula::new(n, clauses.clone());
         let m = clauses.len();
         for trial in 0..40 {
@@ -373,6 +453,10 @@ fn every_kernel_matches_the_original_loop_on_random_states() {
             if trial % 8 == 5 {
                 // Outside the box, where the kernel may not use its lean blocks.
                 state.v = (0..n).map(|_| rng.on_range(-1.5, 1.5)).collect();
+            }
+            if trial % 11 == 8 {
+                // On the walls: every L is 0 or 1, and 1 is what an empty place has.
+                state.v = (0..n).map(|_| if rng.below(2) == 1 { 1.0 } else { -1.0 }).collect();
             }
             state.x_s = (0..m)
                 .map(|_| match trial % 5 {

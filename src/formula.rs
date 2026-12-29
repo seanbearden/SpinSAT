@@ -24,6 +24,9 @@ pub struct Formula {
     /// Blocks of eight clauses taken apart for the kernel. Built on first use and
     /// dropped when a clause is added.
     blocks8: std::sync::OnceLock<Vec<crate::kernel::Block8>>,
+    /// How the lean blocks cover the clauses that are not in `blocks8`. Built on
+    /// first use and dropped when a clause is added.
+    plan: std::sync::OnceLock<crate::kernel::Plan>,
     /// Where each clause sits for the fast kernel (`crate::fast`), which is
     /// off by default. Built on first use and dropped when a clause is added.
     fast: std::sync::OnceLock<Option<crate::fast::FastLayout>>,
@@ -55,6 +58,7 @@ impl Formula {
             by_variable: std::sync::OnceLock::new(),
             free_blocks: std::sync::OnceLock::new(),
             blocks8: std::sync::OnceLock::new(),
+            plan: std::sync::OnceLock::new(),
             fast: std::sync::OnceLock::new(),
         };
         formula.starts.push(0);
@@ -115,6 +119,7 @@ impl Formula {
         self.by_variable.take();
         self.free_blocks.take();
         self.blocks8.take();
+        self.plan.take();
         self.fast.take();
         let first = self.lits.len();
         for &lit in raw_clause {
@@ -176,6 +181,20 @@ impl Formula {
         self.blocks8.get_or_init(|| crate::kernel::blocks8(self))
     }
 
+    /// At most how many bytes the kernels' tables of clauses taken apart will
+    /// need: 13 per clause in a run of eight or more 3-literal clauses (104 per
+    /// block) and 9 per literal elsewhere (`Plan`: 36 for every eight places,
+    /// at least half of them filled).
+    pub fn block_bytes(&self) -> usize {
+        let threes: usize = self.runs.iter().filter(|r| r.three && r.len >= 8).map(|r| r.len / 8 * 8).sum();
+        13 * threes + 9 * (self.packed.len() - 3 * threes)
+    }
+
+    /// Which clauses the wide kernels take together, for the derivative kernel.
+    pub(crate) fn plan(&self) -> &crate::kernel::Plan {
+        self.plan.get_or_init(|| crate::kernel::Plan::build(self))
+    }
+
     /// Which blocks of four and of eight consecutive clauses share no
     /// variable, for the derivative kernel.
     pub(crate) fn free_blocks(&self) -> &crate::kernel::FreeBlocks {
@@ -198,6 +217,7 @@ impl Formula {
             + self.by_variable.get().and_then(Option::as_ref).map_or(0, |t| t.heap_bytes())
             + self.free_blocks.get().map_or(0, |t| t.heap_bytes())
             + self.blocks8.get().map_or(0, |t| std::mem::size_of_val(&t[..]))
+            + self.plan.get().map_or(0, |t| t.heap_bytes())
             + self.fast.get().and_then(Option::as_ref).map_or(0, |t| t.heap_bytes())
     }
 

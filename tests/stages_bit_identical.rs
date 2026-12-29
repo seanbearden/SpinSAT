@@ -623,7 +623,17 @@ fn every_method_follows_the_original_on_every_kernel() {
 #[test]
 fn all_clause_constraints_at_once_are_those_of_one_clause() {
     let mut rng = Rng(8);
-    for (n, m, widths) in [(30, 200, &[3][..]), (30, 203, &[3]), (30, 5, &[3]), (25, 150, &[1, 2, 3, 3, 3, 3, 3, 4])] {
+    let cases = [
+        (30, 200, &[3][..]),
+        (30, 203, &[3]),
+        (30, 5, &[3]),
+        (25, 150, &[1, 2, 3, 3, 3, 3, 3, 4]),
+        (40, 150, &[2]),
+        (40, 150, &[5]),
+        (40, 150, &[7, 6, 1, 5]),
+        (60, 90, &[32, 31, 33]),
+    ];
+    for (n, m, widths) in cases {
         for trial in 0..30 {
             let f = planted(n, m, widths, 100 + trial);
             // Beyond [-1, 1] too, where the cap at 1 matters.

@@ -167,12 +167,16 @@ impl Sums {
             }
         });
         let skipping = params.activity_threshold > 0.0;
-        let enough = if skipping { FREE_SHARE_MIN } else { FREE_SHARE_MIN_LEAN };
         asked.unwrap_or(
             if kernel == Kernel::Avx512
                 && (reads == Reads::Gather || skipping)
                 && formula.total_literals() <= BY_VARIABLE_MAX_LITERALS
-                && formula.free_blocks().share < enough
+                && if skipping || formula.num_vars >= MAX_OFFSET_VARS {
+                    formula.free_blocks().share < FREE_SHARE_MIN
+                } else {
+                    // Padded blocks are far ahead of either order of single clauses.
+                    formula.free_blocks().share + formula.plan().padded_share() < FREE_SHARE_MIN_LEAN
+                }
             {
                 Sums::ByVariable
             } else {
@@ -376,6 +380,9 @@ pub(crate) struct FreeBlocks {
     share: f64,
 }
 
+/// Below this many variables `Block8` and `Row` can hold byte offsets.
+const MAX_OFFSET_VARS: usize = 1 << 28;
+
 /// A block of eight 3-literal clauses, taken apart once for the lean blocks.
 #[repr(C)]
 #[derive(PartialEq)]
@@ -395,7 +402,7 @@ pub(crate) struct Block8 {
 pub(crate) fn blocks8(formula: &Formula) -> Vec<Block8> {
     let (starts, lits, table) = (formula.starts(), formula.packed(), formula.free_blocks());
     let is_free = |bits: &[u64], m: usize| bits[m / 64] >> (m % 64) & 1 != 0;
-    assert!(formula.num_vars < 1 << 28, "offsets do not fit in 31 bits");
+    assert!(formula.num_vars < MAX_OFFSET_VARS, "offsets do not fit in 31 bits");
     let mut out = Vec::new();
     for run in formula.runs().iter().filter(|r| r.three) {
         for m in (run.start..run.start + run.len).step_by(8).filter(|m| m + 8 <= run.start + run.len) {
@@ -416,6 +423,139 @@ pub(crate) fn blocks8(formula: &Formula) -> Vec<Block8> {
         }
     }
     out
+}
+
+/// The clauses in order, cut into stretches that the lean blocks treat alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Span {
+    /// `blocks` entries of `blocks8`, from clause `start` on.
+    Three { start: usize, blocks: usize },
+    /// One entry of `Plan::padded`: eight clauses from `start` on.
+    Padded { start: usize },
+    /// `len` clauses done one after another.
+    Single { start: usize, len: usize },
+}
+
+/// One literal of each of eight clauses.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Row {
+    /// Eight times the variable, as in `Block8`. A clause that has no such
+    /// literal names its first one's variable here and is not in `has`.
+    at: [u32; 8],
+    /// Bit k: the literal of clause k is negated.
+    neg: u8,
+    /// Bit k: clause k has such a literal.
+    has: u8,
+}
+
+/// Eight consecutive clauses of any widths, as if all were as wide as the
+/// widest: `Plan::rows[first..first + width]`.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Padded {
+    first: usize,
+    width: usize,
+    /// No variable occurs twice among the literals, as in `Block8`.
+    free: bool,
+    free_half: [bool; 2],
+}
+
+/// Which clauses the lean blocks take together.
+#[derive(PartialEq)]
+pub(crate) struct Plan {
+    spans: Vec<Span>,
+    padded: Vec<Padded>,
+    rows: Vec<Row>,
+}
+
+/// A block's rows are summed through a buffer of this many.
+const PADDED_WIDTH_MAX: usize = 32;
+
+impl Plan {
+    /// The share of all clauses that are in padded blocks.
+    fn padded_share(&self) -> f64 {
+        let clauses: usize = self
+            .spans
+            .iter()
+            .map(|s| match *s {
+                Span::Three { blocks, .. } => 8 * blocks,
+                Span::Padded { .. } => 8,
+                Span::Single { len, .. } => len,
+            })
+            .sum();
+        (8 * self.padded.len()) as f64 / clauses.max(1) as f64
+    }
+
+    /// The width of a padded block of clauses `m..m + 8`, if they can share one:
+    /// each has a literal, and at least half of the places are filled.
+    fn fits(formula: &Formula, m: usize) -> Option<usize> {
+        let starts = &formula.starts()[m..m + 9];
+        let widths = || starts.windows(2).map(|w| w[1] - w[0]);
+        let widest = widths().max()?;
+        let ok = widest <= PADDED_WIDTH_MAX && 8 * widest <= 2 * (starts[8] - starts[0]) && widths().all(|w| w > 0);
+        ok.then_some(widest)
+    }
+
+    pub(crate) fn build(formula: &Formula) -> Plan {
+        assert!(formula.num_vars < MAX_OFFSET_VARS, "offsets do not fit in 31 bits");
+        let m = formula.num_clauses();
+        let (starts, lits) = (formula.starts(), formula.packed());
+        let mut plan = Plan { spans: Vec::new(), padded: Vec::new(), rows: Vec::new() };
+        // seen[v] = the last half block that named variable v, counted from 1.
+        let mut seen = vec![0usize; formula.num_vars];
+        let mut half = 0;
+        let mut next = 0;
+        let long = formula.runs().iter().filter(|r| r.three && r.len >= 8).map(|r| (r.start, r.len / 8));
+        for (stop, blocks) in long.chain([(m, 0)]) {
+            while next < stop {
+                let width = if next + 8 <= stop { Plan::fits(formula, next) } else { None };
+                let Some(width) = width else {
+                    match plan.spans.last_mut() {
+                        Some(Span::Single { len, .. }) => *len += 1,
+                        _ => plan.spans.push(Span::Single { start: next, len: 1 }),
+                    }
+                    next += 1;
+                    continue;
+                };
+                let first = plan.rows.len();
+                plan.rows.extend((0..width).map(|_| Row { at: [0; 8], neg: 0, has: 0 }));
+                let rows = &mut plan.rows[first..];
+                let mut free_half = [true; 2];
+                let mut apart = true;
+                for k in 0..8 {
+                    half += usize::from(k % 4 == 0);
+                    let c = &lits[starts[next + k]..starts[next + k + 1]];
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        let lit = *c.get(i).unwrap_or(&(c[0] & !1));
+                        row.at[k] = (lit >> 1) * 8;
+                        row.neg |= ((lit & 1) as u8) << k;
+                        row.has |= u8::from(i < c.len()) << k;
+                    }
+                    for &lit in c {
+                        let v = (lit >> 1) as usize;
+                        free_half[k / 4] &= seen[v] != half;
+                        apart &= k < 4 || seen[v] != half - 1;
+                        seen[v] = half;
+                    }
+                }
+                plan.spans.push(Span::Padded { start: next });
+                plan.padded.push(Padded { first, width, free: apart && free_half == [true; 2], free_half });
+                next += 8;
+            }
+            if blocks > 0 {
+                plan.spans.push(Span::Three { start: stop, blocks });
+                next = stop + 8 * blocks;
+            }
+        }
+        plan
+    }
+
+    /// Bytes held, for the memory estimate.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of_val(&self.spans[..])
+            + std::mem::size_of_val(&self.padded[..])
+            + std::mem::size_of_val(&self.rows[..])
+    }
 }
 
 impl FreeBlocks {
@@ -596,7 +736,7 @@ pub fn compute_derivatives_using(
     let lean = by_variable.is_none()
         && kernel != Kernel::Scalar
         && p.activity_threshold <= 0.0
-        && n < 1 << 28 // offsets in `Block8`
+        && n < MAX_OFFSET_VARS
         && max_abs(kernel, &state.v) <= 1.0;
     assert!(kernel.runnable(), "this CPU cannot run the {} kernel", kernel.name());
     // Safety: the asserts above bound every clause index; `Formula` guarantees
@@ -722,30 +862,50 @@ fn map_body<const K: usize>(out: &mut [f64], ins: [&[f64]; K], f: impl Fn([f64; 
 pub fn clause_constraints(kernel: Kernel, formula: &Formula, v: &[f64], c_m: &mut [f64]) {
     assert!(v.len() == formula.num_vars && c_m.len() == formula.num_clauses(), "buffers do not match the formula");
     assert!(kernel.runnable(), "this CPU cannot run the {} kernel", kernel.name());
-    let gather = Reads::best(kernel) == Reads::Gather;
-    for run in formula.runs() {
-        let mut m = run.start;
-        if run.three {
-            let lits = &formula.packed()[formula.starts()[m]..][..3 * run.len];
-            let c = &mut c_m[m..m + run.len];
-            // Safety: three literals per entry of `c`, variables below `num_vars`
-            // (kept by `Formula`), and the CPU can run the kernel.
-            m += unsafe {
-                match (kernel, gather) {
-                    #[cfg(target_arch = "x86_64")]
-                    (Kernel::Avx2, true) => x86::constraints4::<true>(lits, v, c),
-                    #[cfg(target_arch = "x86_64")]
-                    (Kernel::Avx2, false) => x86::constraints4::<false>(lits, v, c),
-                    #[cfg(target_arch = "x86_64")]
-                    (Kernel::Avx512, true) => x86::constraints8::<true>(lits, v, c),
-                    #[cfg(target_arch = "x86_64")]
-                    (Kernel::Avx512, false) => x86::constraints8::<false>(lits, v, c),
-                    _ => 0,
-                }
-            };
-        }
-        for m in m..run.start + run.len {
+    let single = |c_m: &mut [f64], clauses: std::ops::Range<usize>| {
+        for m in clauses {
             c_m[m] = clause_constraint(formula, m, v);
+        }
+    };
+    if kernel == Kernel::Scalar || formula.num_vars >= MAX_OFFSET_VARS {
+        return single(c_m, 0..c_m.len());
+    }
+    let gather = Reads::best(kernel) == Reads::Gather;
+    let plan = formula.plan();
+    let mut others = plan.padded.iter();
+    for span in &plan.spans {
+        match *span {
+            Span::Single { start, len } => single(c_m, start..start + len),
+            Span::Three { start, blocks } => {
+                let lits = &formula.packed()[formula.starts()[start]..][..24 * blocks];
+                let c = &mut c_m[start..start + 8 * blocks];
+                // Safety: three literals per entry of `c`, variables below `num_vars`
+                // (kept by `Formula`), and the CPU can run the kernel.
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    match (kernel, gather) {
+                        (Kernel::Avx512, true) => x86::constraints8::<true>(lits, v, c),
+                        (Kernel::Avx512, false) => x86::constraints8::<false>(lits, v, c),
+                        (_, true) => x86::constraints4::<true>(lits, v, c),
+                        (_, false) => x86::constraints4::<false>(lits, v, c),
+                    };
+                }
+            }
+            Span::Padded { start } => {
+                let b = others.next().expect("an entry for every padded block");
+                let rows = &plan.rows[b.first..b.first + b.width];
+                let c: &mut [f64; 8] = (&mut c_m[start..start + 8]).try_into().unwrap();
+                // Safety: as above; a row's offsets are those of its literals.
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    match (kernel, gather) {
+                        (Kernel::Avx512, true) => x86::padded_constraints8::<true>(rows, v, c),
+                        (Kernel::Avx512, false) => x86::padded_constraints8::<false>(rows, v, c),
+                        (_, true) => x86::padded_constraints4::<true>(rows, v, c),
+                        (_, false) => x86::padded_constraints4::<false>(rows, v, c),
+                    };
+                }
+            }
         }
     }
 }
@@ -1504,16 +1664,31 @@ mod x86 {
     #[target_feature(enable = "avx512f,avx2")]
     pub(super) unsafe fn avx512_lean<const GATHER: bool>(formula: &Formula, p: &Consts, io: &mut Io) {
         // Safety (closure): `lean` passes blocks that match their clauses.
-        lean(formula, p, io, |m, block, io| lean8::<GATHER>(m, block, p, io));
+        lean(
+            formula,
+            p,
+            io,
+            |m, block, io| lean8::<GATHER>(m, block, p, io),
+            |m, block, rows, io| padded8::<GATHER>(m, block, rows, p, io),
+        );
     }
 
     /// The same for AVX2: each block of eight as two halves.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn avx2_lean<const GATHER: bool>(formula: &Formula, p: &Consts, io: &mut Io) {
-        lean(formula, p, io, |m, block, io| {
-            lean4::<GATHER>(m, 0, block, p, io);
-            lean4::<GATHER>(m + 4, 4, block, p, io);
-        });
+        lean(
+            formula,
+            p,
+            io,
+            |m, block, io| {
+                lean4::<GATHER>(m, 0, block, p, io);
+                lean4::<GATHER>(m + 4, 4, block, p, io);
+            },
+            |m, block, rows, io| {
+                padded4::<GATHER>(m, 0, block, rows, p, io);
+                padded4::<GATHER>(m + 4, 4, block, rows, p, io);
+            },
+        );
     }
 
     #[inline(always)]
@@ -1522,23 +1697,26 @@ mod x86 {
         p: &Consts,
         io: &mut Io,
         mut eight: impl FnMut(usize, &Block8, &mut Io),
+        mut padded: impl FnMut(usize, &Padded, &[Row], &mut Io),
     ) {
-        let mut blocks = formula.blocks8().iter();
-        for run in formula.runs() {
-            if run.three {
-                let s0 = *io.starts.get_unchecked(run.start);
-                let mut j = 0;
-                while j + 8 <= run.len {
-                    eight(run.start + j, blocks.next().expect("a block for every eight clauses"), io);
-                    j += 8;
+        let plan = formula.plan();
+        let mut threes = formula.blocks8().iter();
+        let mut others = plan.padded.iter();
+        for span in &plan.spans {
+            match *span {
+                Span::Three { start, blocks } => {
+                    for b in 0..blocks {
+                        eight(start + 8 * b, threes.next().expect("a block for every eight clauses"), io);
+                    }
                 }
-                while j < run.len {
-                    clause_three::<false>(run.start + j, s0, j, run.len, p, io);
-                    j += 1;
+                Span::Padded { start } => {
+                    let b = others.next().expect("an entry for every padded block");
+                    padded(start, b, &plan.rows[b.first..b.first + b.width], io);
                 }
-            } else {
-                for m in run.start..run.start + run.len {
-                    clause_any::<false>(m, p, io);
+                Span::Single { start, len } => {
+                    for m in start..start + len {
+                        clause_any::<false>(m, p, io);
+                    }
                 }
             }
         }
@@ -1648,6 +1826,264 @@ mod x86 {
             }
             let idx = b.at.map(|row| row.map(|at| at / 8));
             add_in_order(dv, &idx, &terms, 0);
+        }
+    }
+
+    /// The entries of `base` for a row's eight clauses.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx2")]
+    unsafe fn row8<const GATHER: bool>(base: *const f64, row: &Row) -> __m512d {
+        if GATHER {
+            _mm512_i32gather_pd::<1>(_mm256_loadu_si256(row.at.as_ptr() as *const _), base)
+        } else {
+            let (lo, hi) = (row4::<false>(base, row, 0), row4::<false>(base, row, 4));
+            _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(lo), hi)
+        }
+    }
+
+    /// The same for clauses `k0..k0 + 4`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn row4<const GATHER: bool>(base: *const f64, row: &Row, k0: usize) -> __m256d {
+        let at = row.at.as_ptr().add(k0);
+        if GATHER {
+            _mm256_i32gather_pd::<1>(base, _mm_loadu_si128(at as *const _))
+        } else {
+            // Volatile: see `read4`.
+            let x = |k: usize| std::ptr::read_volatile(base.byte_add(*at.add(k) as usize));
+            _mm256_setr_pd(x(0), x(1), x(2), x(3))
+        }
+    }
+
+    /// `lean8` for eight clauses of any widths. A place that a clause does not
+    /// fill has L = 1, the value `clause_any` starts its search with, so it
+    /// is never the minimum; its term is -0.0 for its clause's first variable,
+    /// which changes no sum.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx2")]
+    unsafe fn padded8<const GATHER: bool>(m: usize, b: &Padded, rows: &[Row], p: &Consts, io: &mut Io) {
+        let v = io.v.as_ptr();
+        let one = _mm512_set1_pd(1.0);
+        let half = _mm512_set1_pd(0.5);
+        let minus = _mm512_set1_epi64(i64::MIN);
+        let flipv = |x: __m512d, s: __m512i| _mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(x), s));
+
+        // wins[i], bit k: literal i is the smallest so far in clause k.
+        let mut wins = [0xffu8; PADDED_WIDTH_MAX];
+        let mut mn = one;
+        let mut sec = one;
+        for (i, row) in rows.iter().enumerate() {
+            let s = _mm512_maskz_mov_epi64(row.neg, minus);
+            let l = _mm512_fnmadd_pd(flipv(half, s), row8::<GATHER>(v, row), half);
+            let l = _mm512_mask_mov_pd(one, row.has, l);
+            if i > 0 {
+                wins[i] = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(l, mn);
+                sec = _mm512_max_pd(_mm512_min_pd(l, sec), mn);
+            }
+            mn = _mm512_min_pd(l, mn);
+        }
+        // Leave each clause's bit only with the last winner, its minimum.
+        let mut later = 0u8;
+        for w in wins[..rows.len()].iter_mut().rev() {
+            *w &= !later;
+            later |= *w;
+        }
+
+        let xs = _mm512_loadu_pd(io.x_s.as_ptr().add(m));
+        let xl = _mm512_loadu_pd(io.x_l.as_ptr().add(m));
+        let am = _mm512_loadu_pd(io.alpha_m.as_ptr().add(m));
+        _mm512_storeu_pd(io.c_m.as_mut_ptr().add(m), mn);
+        let dxs = _mm512_mul_pd(
+            _mm512_mul_pd(_mm512_set1_pd(p.beta), _mm512_add_pd(xs, _mm512_set1_pd(p.epsilon))),
+            _mm512_sub_pd(mn, _mm512_set1_pd(p.gamma)),
+        );
+        _mm512_storeu_pd(io.dx_s.as_mut_ptr().add(m), dxs);
+        let dxl = _mm512_mul_pd(am, _mm512_sub_pd(mn, _mm512_set1_pd(p.delta)));
+        _mm512_storeu_pd(io.dx_l.as_mut_ptr().add(m), dxl);
+
+        let fs = _mm512_mul_pd(xl, xs);
+        let by_mn = _mm512_mul_pd(fs, mn);
+        let by_sec = _mm512_mul_pd(fs, sec);
+        let memory = _mm512_add_pd(one, _mm512_mul_pd(_mm512_set1_pd(p.zeta), xl));
+        let memory = if p.rigidity_linear { memory } else { _mm512_mul_pd(memory, mn) };
+        let h = _mm512_mul_pd(_mm512_mul_pd(memory, _mm512_sub_pd(one, xs)), mn);
+
+        let dv = io.dv.as_mut_ptr();
+        let nothing = _mm512_set1_pd(-0.0);
+        if b.free {
+            for (row, &k) in rows.iter().zip(&wins) {
+                let s = _mm512_maskz_mov_epi64(row.neg, minus);
+                let g = _mm512_mask_mov_pd(nothing, row.has, flipv(_mm512_mask_mov_pd(by_mn, k, by_sec), s));
+                let d = _mm512_add_pd(row8::<GATHER>(dv, row), g);
+                let d = _mm512_mask_add_pd(d, k, d, flipv(h, s));
+                _mm512_i32scatter_pd::<1>(dv, _mm256_loadu_si256(row.at.as_ptr() as *const _), d);
+            }
+        } else {
+            // Not set to zero first: that would cost more than filling it.
+            let mut terms = std::mem::MaybeUninit::<[[f64; 8]; PADDED_WIDTH_MAX]>::uninit();
+            let g = terms.as_mut_ptr() as *mut f64;
+            let mut at = _mm256_setzero_si256();
+            let mut last = h;
+            for (i, (row, &k)) in rows.iter().zip(&wins).enumerate() {
+                let s = _mm512_maskz_mov_epi64(row.neg, minus);
+                let x = flipv(_mm512_mask_mov_pd(by_mn, k, by_sec), s);
+                _mm512_storeu_pd(g.add(8 * i), _mm512_mask_mov_pd(nothing, row.has, x));
+                last = _mm512_mask_mov_pd(last, k, flipv(h, s));
+                let here = _mm512_castsi256_si512(_mm256_loadu_si256(row.at.as_ptr() as *const _));
+                at = _mm512_castsi512_si256(_mm512_mask_mov_epi32(_mm512_castsi256_si512(at), k as u16, here));
+            }
+            let mut h = [0.0f64; 8];
+            let mut min_at = [0u32; 8];
+            _mm512_storeu_pd(h.as_mut_ptr(), last);
+            _mm256_storeu_si256(min_at.as_mut_ptr() as *mut _, at);
+            add_padded(dv, rows, 0, g, &h, &min_at);
+        }
+    }
+
+    /// Adds the terms of the `N` clauses from `k0` of a padded block to `dv`, one
+    /// clause after another: its gradient terms (`g`, `N` for each row), then its rigidity term
+    /// `h` to the variable at offset `min_at`.
+    #[inline(always)]
+    unsafe fn add_padded<const N: usize>(
+        dv: *mut f64,
+        rows: &[Row],
+        k0: usize,
+        g: *const f64,
+        h: &[f64; N],
+        min_at: &[u32; N],
+    ) {
+        for k in 0..N {
+            for (i, row) in rows.iter().enumerate() {
+                *dv.byte_add(row.at[k0 + k] as usize) += *g.add(N * i + k);
+            }
+            *dv.byte_add(min_at[k] as usize) += h[k];
+        }
+    }
+
+    /// C_m of a padded block (see `constraints8`).
+    #[target_feature(enable = "avx512f,avx2")]
+    pub(super) unsafe fn padded_constraints8<const GATHER: bool>(rows: &[Row], v: &[f64], c_m: &mut [f64; 8]) {
+        let minus = _mm512_set1_epi64(i64::MIN);
+        let mut min = _mm512_set1_pd(2.0);
+        for row in rows {
+            let x = _mm512_castpd_si512(row8::<GATHER>(v.as_ptr(), row));
+            let x = _mm512_castsi512_pd(_mm512_mask_xor_epi64(x, row.neg, x, minus));
+            // A place without a literal leaves the minimum as it is.
+            min = _mm512_mask_min_pd(min, row.has, _mm512_sub_pd(_mm512_set1_pd(1.0), x), min);
+        }
+        _mm512_storeu_pd(c_m.as_mut_ptr(), _mm512_mul_pd(_mm512_set1_pd(0.5), min));
+    }
+
+    /// The same with AVX2, as two halves.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn padded_constraints4<const GATHER: bool>(rows: &[Row], v: &[f64], c_m: &mut [f64; 8]) {
+        for k0 in [0, 4] {
+            let to_sign = _mm256_sub_epi64(_mm256_set1_epi64x(63 - k0 as i64), _mm256_setr_epi64x(0, 1, 2, 3));
+            let spread =
+                |bits: u8| _mm256_castsi256_pd(_mm256_sllv_epi64(_mm256_set1_epi64x(bits as i64), to_sign));
+            let mut min = _mm256_set1_pd(2.0);
+            for row in rows {
+                let sign = _mm256_and_pd(spread(row.neg), _mm256_set1_pd(-0.0));
+                let x = _mm256_xor_pd(row4::<GATHER>(v.as_ptr(), row, k0), sign);
+                let smaller = _mm256_min_pd(_mm256_sub_pd(_mm256_set1_pd(1.0), x), min);
+                min = _mm256_blendv_pd(min, smaller, spread(row.has));
+            }
+            _mm256_storeu_pd(c_m.as_mut_ptr().add(k0), _mm256_mul_pd(_mm256_set1_pd(0.5), min));
+        }
+    }
+
+    /// `padded8` for clauses `k0..k0 + 4` of the block; `m` is the first of them.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn padded4<const GATHER: bool>(
+        m: usize,
+        k0: usize,
+        b: &Padded,
+        rows: &[Row],
+        p: &Consts,
+        io: &mut Io,
+    ) {
+        let v = io.v.as_ptr();
+        let one = _mm256_set1_pd(1.0);
+        let half = _mm256_set1_pd(0.5);
+        // Lane k's bit of a byte moved to the sign bit (see `lean4`).
+        let to_sign = _mm256_sub_epi64(_mm256_set1_epi64x(63 - k0 as i64), _mm256_setr_epi64x(0, 1, 2, 3));
+        let spread = |bits: u8| _mm256_castsi256_pd(_mm256_sllv_epi64(_mm256_set1_epi64x(bits as i64), to_sign));
+        let nothing = _mm256_set1_pd(-0.0);
+        let sign = |row: &Row| _mm256_and_pd(spread(row.neg), nothing);
+
+        let mut wins = [_mm256_castsi256_pd(_mm256_set1_epi64x(-1)); PADDED_WIDTH_MAX];
+        let mut mn = one;
+        let mut sec = one;
+        for (i, row) in rows.iter().enumerate() {
+            let x = _mm256_xor_pd(row4::<GATHER>(v, row, k0), sign(row));
+            let l = _mm256_mul_pd(half, _mm256_sub_pd(one, x));
+            let l = _mm256_blendv_pd(one, l, spread(row.has));
+            if i > 0 {
+                wins[i] = _mm256_cmp_pd::<_CMP_LT_OQ>(l, mn);
+                sec = _mm256_max_pd(_mm256_min_pd(l, sec), mn);
+            }
+            mn = _mm256_min_pd(l, mn);
+        }
+        let mut later = _mm256_setzero_pd();
+        for w in wins[..rows.len()].iter_mut().rev() {
+            *w = _mm256_andnot_pd(later, *w);
+            later = _mm256_or_pd(later, *w);
+        }
+
+        let xs = _mm256_loadu_pd(io.x_s.as_ptr().add(m));
+        let xl = _mm256_loadu_pd(io.x_l.as_ptr().add(m));
+        let am = _mm256_loadu_pd(io.alpha_m.as_ptr().add(m));
+        _mm256_storeu_pd(io.c_m.as_mut_ptr().add(m), mn);
+        let dxs = _mm256_mul_pd(
+            _mm256_mul_pd(_mm256_set1_pd(p.beta), _mm256_add_pd(xs, _mm256_set1_pd(p.epsilon))),
+            _mm256_sub_pd(mn, _mm256_set1_pd(p.gamma)),
+        );
+        _mm256_storeu_pd(io.dx_s.as_mut_ptr().add(m), dxs);
+        let dxl = _mm256_mul_pd(am, _mm256_sub_pd(mn, _mm256_set1_pd(p.delta)));
+        _mm256_storeu_pd(io.dx_l.as_mut_ptr().add(m), dxl);
+
+        let fs = _mm256_mul_pd(xl, xs);
+        let by_mn = _mm256_mul_pd(fs, mn);
+        let by_sec = _mm256_mul_pd(fs, sec);
+        let memory = _mm256_add_pd(one, _mm256_mul_pd(_mm256_set1_pd(p.zeta), xl));
+        let memory = if p.rigidity_linear { memory } else { _mm256_mul_pd(memory, mn) };
+        let h = _mm256_mul_pd(_mm256_mul_pd(memory, _mm256_sub_pd(one, xs)), mn);
+
+        let dv = io.dv.as_mut_ptr();
+        let term = |row: &Row, k: __m256d| {
+            let g = _mm256_xor_pd(_mm256_blendv_pd(by_mn, by_sec, k), sign(row));
+            _mm256_blendv_pd(nothing, g, spread(row.has))
+        };
+        if b.free_half[k0 / 4] {
+            for (row, &k) in rows.iter().zip(&wins) {
+                let d = _mm256_add_pd(row4::<GATHER>(dv, row, k0), term(row, k));
+                // Zeros in the other lanes, which change no sum (see `lean8`).
+                let d = _mm256_add_pd(d, _mm256_and_pd(k, _mm256_xor_pd(h, sign(row))));
+                let to = |k: usize| dv.byte_add(row.at[k0 + k] as usize);
+                let (lo, hi) = (_mm256_castpd256_pd128(d), _mm256_extractf128_pd::<1>(d));
+                _mm_storel_pd(to(0), lo);
+                _mm_storeh_pd(to(1), lo);
+                _mm_storel_pd(to(2), hi);
+                _mm_storeh_pd(to(3), hi);
+            }
+        } else {
+            // Not set to zero first: that would cost more than filling it.
+            let mut terms = std::mem::MaybeUninit::<[[f64; 4]; PADDED_WIDTH_MAX]>::uninit();
+            let g = terms.as_mut_ptr() as *mut f64;
+            let mut last = h;
+            let mut at = _mm256_setzero_pd();
+            for (i, (row, &k)) in rows.iter().zip(&wins).enumerate() {
+                _mm256_storeu_pd(g.add(4 * i), term(row, k));
+                last = _mm256_blendv_pd(last, _mm256_xor_pd(h, sign(row)), k);
+                let here = _mm256_cvtepu32_epi64(_mm_loadu_si128(row.at.as_ptr().add(k0) as *const _));
+                at = _mm256_blendv_pd(at, _mm256_castsi256_pd(here), k);
+            }
+            let mut h = [0.0f64; 4];
+            let mut wide_at = [0u64; 4];
+            _mm256_storeu_pd(h.as_mut_ptr(), last);
+            _mm256_storeu_si256(wide_at.as_mut_ptr() as *mut _, _mm256_castpd_si256(at));
+            add_padded(dv, rows, k0, g, &h, &wide_at.map(|x| x as u32));
         }
     }
 
@@ -1832,6 +2268,70 @@ mod tests {
                 }
                 let got: Vec<bool> = (0..f.num_clauses()).map(|m| bit(bits, m)).collect();
                 assert_eq!(got, want, "blocks of {width}, n={n} m={m} window={window}");
+            }
+        }
+    }
+
+    /// Every clause is in one span, padded blocks hold its literals in order,
+    /// and the tables stay within what the memory estimate reserves.
+    #[test]
+    fn plan_covers_every_clause_once() {
+        // The width of clause `m` in each of the formulas; 70 is too wide.
+        let widths: [fn(usize) -> usize; 6] = [
+            |_| 5,
+            |m| 2 + m % 2,
+            |m| if m % 40 < 21 { 3 } else { 1 + m % 6 },
+            |m| if m % 9 == 4 { 70 } else { 3 },
+            |m| if m % 8 == 0 { 9 } else { 1 },
+            // Eleven literals in a block of 32 places: too empty to pad.
+            |m| if m % 8 == 0 { 4 } else { 1 },
+        ];
+        for (i, width) in widths.into_iter().enumerate() {
+            for m in [0, 7, 8, 203] {
+                let clause = |c: usize| {
+                    (0..width(c) as i32).map(|j| (c as i32 % 7 + j + 1) * if j % 3 == 1 { -1 } else { 1 }).collect()
+                };
+                let f = Formula::new(80, (0..m).map(clause).collect());
+                let plan = f.plan();
+                let mut next = 0;
+                let mut threes = 0;
+                let mut others = plan.padded.iter();
+                for span in &plan.spans {
+                    match *span {
+                        Span::Three { start, blocks } => {
+                            assert_eq!(start, next);
+                            assert!((start..start + 8 * blocks).all(|c| f.clause(c).len() == 3));
+                            threes += blocks;
+                            next += 8 * blocks;
+                        }
+                        Span::Padded { start } => {
+                            assert_eq!(start, next);
+                            let b = others.next().unwrap();
+                            for k in 0..8 {
+                                let got: Vec<(usize, bool)> = plan.rows[b.first..b.first + b.width]
+                                    .iter()
+                                    .filter(|r| r.has >> k & 1 == 1)
+                                    .map(|r| (r.at[k] as usize / 8, r.neg >> k & 1 == 1))
+                                    .collect();
+                                let want: Vec<(usize, bool)> =
+                                    f.clause(start + k).iter().map(|l| (l.0, l.1 < 0.0)).collect();
+                                assert_eq!(got, want, "formula {i}, clause {}", start + k);
+                            }
+                            next += 8;
+                        }
+                        Span::Single { start, len } => {
+                            assert_eq!(start, next);
+                            next += len;
+                        }
+                    }
+                }
+                assert_eq!((next, others.count(), threes), (m, 0, f.blocks8().len()), "formula {i}");
+                let taken_apart = std::mem::size_of_val(f.blocks8()) + std::mem::size_of_val(&plan.rows[..]);
+                assert!(taken_apart <= f.block_bytes(), "formula {i}: {taken_apart} bytes");
+                // Five literals everywhere: padded as far as whole blocks go.
+                if i == 0 && m > 0 {
+                    assert_eq!(plan.padded_share(), (m / 8 * 8) as f64 / m as f64);
+                }
             }
         }
     }

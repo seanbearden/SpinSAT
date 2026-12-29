@@ -42,8 +42,9 @@ Why that still leaves room to be faster:
 
 A formula is stored as one flat list of literals. Stretches of consecutive
 clauses that have exactly three literals on three different variables are
-recorded as "runs"; the wide kernels work on those. Any other clause (other
-width, or a repeated variable) goes through the general one-clause code.
+recorded as "runs", which the wide kernels work on directly. Other clauses are
+taken eight at a time as well, as "padded blocks" (below). What is left goes
+through the general one-clause code.
 
 ### Two ways to form the sums
 
@@ -102,6 +103,33 @@ The solver also starts its arrays on cache lines (`src/aligned.rs`). `malloc`
 gives 16-byte alignment, with which every 64-byte load or store touches two
 lines; this makes the state update nearly twice as fast at 2,000 variables
 (7.1 to 4.0 microseconds).
+
+### Padded blocks: clauses of other widths
+
+Eight consecutive clauses of any widths are computed together as if all were
+as wide as the widest (`padded8`, and `padded4` twice with AVX2). A place that a
+clause does not fill gets values that cannot change a bit:
+
+* **its L is 1**, the value the plain loop starts its search with. A literal
+  only becomes the minimum by being strictly smaller, so an empty place never
+  does, and the second smallest starts at 1 in any case;
+* **its term is -0.0**, for the variable of its clause's first literal. Adding
+  -0.0 changes no number.
+
+The sums follow the rule of the 3-literal blocks: all lanes at once where the
+eight clauses (four, with AVX2) name no variable twice, otherwise clause after
+clause. That order also covers a clause that names a variable twice.
+
+`Plan` works out once per formula which clauses go where, in clause order:
+whole blocks of eight inside runs of 3-literal clauses go to `Block8`; anything
+between them is padded if the widest of the eight has at most 32 literals and
+at least half of the places are filled; the rest is done one clause at a time.
+A padded block takes 36 bytes per place of its widest clause. The same blocks
+serve `clause_constraints`, which Strang calls. Like the lean blocks they need
+voltages within [-1, 1] and no clause skipping, else the plain code runs.
+
+Ordinary 3-SAT profits as well, because the solver's preprocessing leaves some
+clauses of other widths, which used to break up the runs.
 
 ### Two ways to read the voltages
 
@@ -191,6 +219,13 @@ planted in this code, the tests catch 36. The five others change no result: the
 last bit of the polynomial's smallest coefficient, a bound on ε the solver
 never reaches, two checks for NaN that were redundant and are gone, and a
 choice between two ways with equal results.
+
+Clauses of other widths have their own cases there: every width from 1 to 12
+and 31 to 33, mixtures, empty clauses, repeated variables, voltages exactly at
+±1, and blocks with one shared variable at every pair of places. Of 51 errors
+planted in the padded blocks, the tests catch 48. Two of the others change no
+result (the sign of a zero, and the sign bit of an empty place); the third
+needs a formula with 268 million variables.
 
 The random states include voltages outside [-1, 1], where the lean blocks must
 not run. Of 22 errors planted in the lean blocks and the code around them (a
@@ -460,8 +495,8 @@ and 1.0 to 1.14x at 500 variables with AVX-512).
 * **Strang at 500 variables** is a special case: that run reaches a solution,
   after which dt grows and the old code spent its time in the slow path of
   `exp` for huge exponents.
-* **Wider or mixed clauses** gain less, because their derivatives take the
-  general one-clause code: 1.04 to 1.08x on a 5-SAT formula, 1.36 to 1.46x on
+* **Wider or mixed clauses** gained less, because their derivatives still took
+  the general one-clause code (see the next section): 1.04 to 1.08x on a 5-SAT formula, 1.36 to 1.46x on
   3-SAT with 30% two-literal clauses.
 * **The scalar kernel** (no AVX2) gains nothing: 0.97 to 1.03x.
 * **Whole runs** (`-s 1 --max-steps 6000 --no-restart`, five files from 500 to
@@ -475,6 +510,69 @@ and 1.0 to 1.14x at 500 variables with AVX-512).
   whole steps were not timed.
 
 Program and rows: `tools/exact-memory/`.
+
+### Clauses of other widths
+
+Same machine as in the last section (Xeon at 2.10 GHz, family 6, model 207)
+and same method, 2026-12-29. Old is main at `e39532a`, new is this change, 21
+turns each, two rounds. Each cell is the mean of the two rounds' median gains,
+and in brackets the new time per step in microseconds. All runs ended in the
+same state, bit for bit. The machine was noisy: the two rounds of one cell
+differ by 2.1% (median) and 66% at worst.
+
+AVX-512:
+
+| Formula, variables, clauses | Euler | Trapezoid | RK4 | BS3 | Strang |
+|---|---|---|---|---|---|
+| 4-SAT, 2,000, 18,000 | 6.48x (143) | 5.36x (348) | 5.62x (633) | 5.27x (437) | 5.51x (759) |
+| 5-SAT, 400, 7,200 | 6.31x (54) | 5.62x (126) | 5.57x (251) | 5.05x (216) | 5.58x (326) |
+| 5-SAT, 5,000, 90,000 | 5.67x (1,008) | 5.05x (1,957) | 5.13x (3,882) | 4.88x (3,200) | 5.51x (4,685) |
+| 7-SAT, 150, 10,500 | 5.91x (115) | 5.55x (248) | 5.31x (513) | 5.01x (476) | 5.38x (663) |
+| 2 and 3 literals (30% pairs), 1,500, 3,310 | 3.21x (21) | 2.78x (49) | 2.62x (84) | 2.57x (68) | 2.62x (107) |
+| 2 and 3 literals (60% pairs), 1,500, 3,310 | 5.78x (15) | 4.46x (38) | 3.97x (75) | 4.21x (60) | 4.21x (94) |
+| 2, 3 and 4 literals, 20,000, 60,000 | 4.40x (498) | 3.81x (1,229) | 3.73x (2,573) | 3.42x (2,107) | 3.86x (3,168) |
+| graph coloring (90% pairs), 1,500, 5,150 | 4.25x (24) | 3.62x (56) | 3.47x (117) | 3.65x (88) | 3.48x (145) |
+| 2 to 7 literals in groups, 1,200, 6,000 | 3.99x (40) | 3.59x (118) | 3.52x (228) | 3.41x (148) | 3.66x (225) |
+| 3-SAT, 500, 2,150 | 1.01x | 1.04x | 1.00x | 1.00x | 1.04x |
+| 3-SAT, 2,000, 8,600 | 1.00x | 1.00x | 1.01x | 0.98x | 1.02x |
+| 3-SAT, 8,000, 34,400 | 1.00x | 0.99x | 0.99x | 1.00x | 0.98x |
+| 3-SAT, 50,000, 215,000 | 0.99x | 0.96x | 1.00x | 1.04x | 0.99x |
+
+AVX2:
+
+| Formula, variables, clauses | Euler | Trapezoid | RK4 | BS3 | Strang |
+|---|---|---|---|---|---|
+| 4-SAT, 2,000, 18,000 | 3.95x (173) | 3.65x (401) | 3.55x (827) | 3.42x (661) | 3.69x (1,016) |
+| 5-SAT, 400, 7,200 | 3.25x (113) | 3.02x (245) | 3.36x (423) | 3.34x (320) | 3.31x (545) |
+| 5-SAT, 5,000, 90,000 | 3.23x (1,745) | 3.33x (2,865) | 3.48x (5,476) | 3.35x (4,385) | 3.50x (7,137) |
+| 7-SAT, 150, 10,500 | 3.56x (188) | 3.38x (409) | 3.27x (833) | 3.19x (641) | 3.38x (1,047) |
+| 2 and 3 literals (30% pairs), 1,500, 3,310 | 1.33x (26) | 1.33x (62) | 1.31x (126) | 1.31x (99) | 1.42x (158) |
+| 2 and 3 literals (60% pairs), 1,500, 3,310 | 2.98x (26) | 2.46x (64) | 2.31x (127) | 2.10x (115) | 2.38x (157) |
+| 2, 3 and 4 literals, 20,000, 60,000 | 2.99x (706) | 2.64x (1,756) | 2.54x (3,629) | 2.63x (2,805) | 2.69x (4,407) |
+| graph coloring (90% pairs), 1,500, 5,150 | 1.63x (64) | 1.64x (124) | 1.50x (300) | 1.58x (231) | 1.52x (377) |
+| 2 to 7 literals in groups, 1,200, 6,000 | 2.15x (62) | 2.02x (140) | 1.67x (329) | 1.90x (212) | 1.73x (405) |
+| 3-SAT, 500, 2,150 | 0.99x | 1.00x | 0.99x | 0.99x | 1.00x |
+| 3-SAT, 2,000, 8,600 | 1.01x | 1.02x | 0.99x | 0.99x | 0.99x |
+| 3-SAT, 8,000, 34,400 | 0.99x | 1.01x | 1.00x | 1.01x | 0.99x |
+| 3-SAT, 50,000, 215,000 | 1.00x | 1.03x | 1.00x | 1.04x | 1.02x |
+
+* **AVX2 gains less on pairs and triples** (1.3 to 1.7x on the 30% mixture and
+  on graph coloring): the sums of four short clauses are a larger part there.
+* **3-SAT without preprocessing** (the last four rows) does not change.
+* **Whole runs on the competition's 3-SAT files** do gain, because
+  preprocessing leaves clauses of other widths in them: five files of
+  `benchmarks/submission/`, 500 to 2,000 variables, default settings,
+  `--no-restart --max-steps 20000`, AVX-512, CPU time, 15 pairs each: 1.10 to 1.17x
+  (medians by file). All 75 pairs gave the same output, steps and final numbers.
+* **Whole runs on wide and mixed formulas**: 126 of 126 pairs the same (seven
+  formulas, five methods and `--preset wide`, three pairs each). 4-, 5- and
+  7-SAT run 3.2 to 5.9x faster, except one run of 0.02 s where start-up counts
+  (2.4x); mixed formulas 1.3 to 4.4x, the least on runs of 0.02 s. Two medians on plain 3-SAT showed a slowdown (0.73 and 0.85x, from three pairs);
+  31 more pairs of each gave 1.10x and 1.01x, so those were noise.
+* **Not timed:** a machine with slow gathers, an AMD machine, the
+  competition's machine, and the released (musl) binary.
+
+Program and rows: `tools/padded-blocks/`.
 
 The comparisons with the fast kernel below were made before free blocks, plain
 loads and lean blocks. Its lead over the default kernel is much smaller now.
