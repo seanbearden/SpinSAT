@@ -15,10 +15,8 @@ coverage:
       default:
         target: 70%
 
-comment:
-  layout: "reach,diff,flags,components,files"
-  behavior: default
-  require_changes: true
+# No comment on the pull request: each one notified the owner. Coverage still shows in the checks.
+comment: false
 
 ignore:
   - "scripts/**"
