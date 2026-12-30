@@ -14,13 +14,13 @@ lake env lean SpinSATProofs/Audit.lean   # prints the axioms of each main theore
 ```
 
 No `sorry`, no added axioms: `Audit.lean` reports only Lean's standard three,
-`[propext, Classical.choice, Quot.sound]`, for all 71 main theorems (`gauge_holds` needs only
+`[propext, Classical.choice, Quot.sound]`, for all 80 main theorems (`gauge_holds` needs only
 `propext`).
 
 `#print axioms` alone is not enough on Lean 4.37+: with asynchronous elaboration, a theorem whose
 proof failed at a heartbeat limit can still be listed as depending on no axioms. `check.sh`
 elaborates every file with `-D Elab.async=false`, fails on any error or `sorry` in any file, and
-fails unless every line of the audit names only the three standard axioms. All 71 pass it
+fails unless every line of the audit names only the three standard axioms. All 80 pass it
 (the first 55 were rebuilt this way on 2026-12-30 with Lean 4.37.0 and Mathlib `b19a33db`).
 
 ## Model as formalised
@@ -53,6 +53,11 @@ fails unless every line of the audit names only the three standard axioms. All 7
 | Converge | `basin_plane_false` | SM's proof of Thm. VII.2 says `v_i → v⁰_i` on the **given** proper index set `I`. False: on `y₁ ∨ y₂` from `v = (0.6, 0.7)`, `x_s = 0`, `I = {y₁}` is proper and the start is in its restricted orthant (`γ ≥ 1/5`, so the paper's `1/4`), yet on every run `v₁ = 0.6` for ever. The run reaches the plane of `{y₂}` instead | **counterexample** (to the proof; the theorem holds with "some solution face") |
 | Volume | `hasDerivAt_phi`, `Phi_det`, `euler_v_eq_phi` | in that region (`x_s = 0`), at fixed memory and holding literals, the code's voltage update is a map of each `v_i` alone; its Jacobian is diagonal and `det(I + dt J) = ∏_i (1 - dt/2 · Σ_{k held by i} p K_k C_k^{p-1})`, `K = b + ζ x_l` | proved |
 | Volume | `dphi_paper`, `abs_det_le_one`, `dphi_at_solution` | paper rigidity: factor `1 - dt/2 · Σ K` (the discrete SM Sec. X divergence), so `|det| ≤ 1` when `0 ≤ dt Σ K ≤ 4` on every variable; code rigidity `C²`: the factor is exactly 1 at a solution face, so the step stops contracting volume there | proved |
+| Lipschitz | `Lval_lipschitz`, `Cm_lipschitz` | SM Sec. IV: every literal value and clause function is `1/2`-Lipschitz in the sup norm, so `ẋ_s` and `ẋ_l` depend on `v` through Lipschitz functions | proved |
+| Lipschitz | `rigidity_discontinuous`, `field_discontinuous` | the voltage field is **not continuous**, so Picard–Lindelöf (SM Thm. IV.1) does not apply to it: on `y₁ ∨ y₂` with `x_s = 0`, both rigidity forms, any memory and **any** rule for the holding literal at ties, the push on `v₁` jumps between `K C^p` and `0` across every tie point `v₁ = v₂ < 1`. This is why SM Sec. V needs Carathéodory solutions | proved |
+| Lipschitz | `p_product_not_metric` | SM Lemma IV.2 allows a "p-product metric" for every `p ∈ (0, ∞)`; for `p = 1/2` on `ℝ²` the triangle inequality fails (`4 > 1 + 1`). The lemma holds for `p ≥ 1` | **counterexample** (minor) |
+| Trace | `Ggrad_diag_const`, `gradient_diag_zero` | SM Sec. VIII.C: on clauses with distinct variables, the gradient-like push on `v_i` does not depend on `v_i`, for any memory; so the diagonal of its Jacobian is `0` | proved |
+| Trace | `zero_diag_not_hurwitz`, `rotation_conserves` | zero diagonal ⇒ some eigenvalue has real part `≥ 0` (they sum to the trace), so such a fixed point is never asymptotically stable by linearisation. But SM's "cannot be stable" is too strong: `[[0,1],[-1,0]]` has zero diagonal and conserves `|v|²`, a stable (not attracting) fixed point | proved |
 | Divergence | `div_paper`, `div_code`, `div_xs` | `∂/∂v_i` of the rigidity term is `-K/2` (paper) and `-K·C` (code, `p = 2`); `∂ẋ_s/∂x_s = β(C - γ)` | proved |
 | Periodic | `mean_C_xl`, `mean_C_xs`, `no_periodic_unclamped` | on a closed orbit of period `T`, a clause whose `x_l` stays off its bounds has `∫₀ᵀ C = δT`, one whose `x_s` stays off its bounds has `∫₀ᵀ C = γT`; since `δ < γ`, **no periodic orbit lets any clause keep both memories unclamped for a whole period** | proved |
 | Balance | `balance`, `avg_C_free`, `tendsto_avg_C_free`, `int_C_le`, `violated_time_le`, `violated_fraction_le` | projected flow, `ẋ_l = α(C - δ)` off the floor and held at 1 while `C ≤ δ`, cap never reached, fixed `α`: total memory gained `Σ_m (x_l,m(T) - x_l,m(0)) = α Σ_m ∫ A_m`; a clause that stays off its floor has `∫₀ᵀ C = δT + (x_l(T) - x_l(0))/α`, so its time mean of `C` tends to `δ` whenever `x_l(T)/T → 0`; every clause has `∫₀ᵀ C ≤` the same bound; so the time-averaged violated fraction is at most `2δ + 2(mean x_l(T) - mean x_l(0))/(αT)` | proved |
@@ -237,6 +242,12 @@ the code's discrete step and any memory dynamics. The obvious extension, the pot
    `fixed_uncapped_iff` already proves that corollary directly.
 7. **Gauge invariance (SM Prop. VI.3)** is exact for the code's discrete step, adaptive `dt`
    included (`euler_gauge`), so results proved for the all-true solution hold for every solution.
+8. **SM Sec. IV.** Picard–Lindelöf needs a Lipschitz field, and the DMM voltage field is not
+   even continuous at the ties of the holding literal (`field_discontinuous`), whatever tie rule is
+   used. The SM handles this in Sec. V (Carathéodory solutions), not in Sec. IV. Lemma IV.2's
+   "p-product metric" needs `p ≥ 1`.
+9. **SM Sec. VIII.C.** The zero trace of the gradient-like Jacobian is proved; it rules out
+   asymptotic stability by linearisation, not stability.
 
 Not covered: the Euler `x_s` update's exponential variant used by the non-Euler methods, floating
 point (a power-of-two `λ` should make the symmetry exact in floats too; unproved), and the `α_m` clock.
