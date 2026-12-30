@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.24](https://github.com/seanbearden/SpinSAT/compare/v0.5.23...v0.5.24) - 2026-12-29
+
+### Added
+
+- run many seeds of one formula at once with --seeds
+
+### Other
+
+- the NEON kernel, its tests and its measured speed
+- a NEON kernel for 64-bit ARM
+- compute eight clauses of any width at once
+- advance the memories of several clauses at once in Trapezoid, RK4, BS3 and Strang
+
 ## [0.5.23](https://github.com/seanbearden/SpinSAT/compare/v0.5.22...v0.5.23) - 2026-12-28
 
 ### Other
