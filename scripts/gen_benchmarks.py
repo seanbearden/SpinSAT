@@ -8,6 +8,9 @@ import os
 import random
 import sys
 
+from planted_threshold import barthel, kappa
+
+
 def satisfies(solution, clauses):
     """True if the assignment (list of bool, index = variable - 1) satisfies every clause."""
     return all(any(solution[abs(l) - 1] == (l > 0) for l in c) for c in clauses)
@@ -86,7 +89,7 @@ def main():
             fpath = os.path.join(outdir, fname)
             comment = f"{desc}, seed={seed}, p0={p0}, ratio={ratio}"
             write_cnf(fpath, n_vars_actual, n_clauses, clauses, comment)
-            print(f"Generated {fname} ({n_vars}v, {n_clauses}c)")
+            print(f"Generated {fname} ({n_vars}v, {n_clauses}c, kappa {kappa(barthel(p0), ratio):.2f})")
             idx += 1
 
 if __name__ == "__main__":
