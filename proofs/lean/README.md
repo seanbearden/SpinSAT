@@ -10,10 +10,18 @@ cd proofs/lean
 lake exe cache get      # prebuilt Mathlib
 lake build              # builds every file
 lake env lean SpinSATProofs/Audit.lean   # prints the axioms of each main theorem
+./check.sh              # all of the above, each file elaborated synchronously; fails on any doubt
 ```
 
-No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Quot.sound]`
-(Lean's standard three) for all 55 main theorems.
+No `sorry`, no added axioms: `Audit.lean` reports only Lean's standard three,
+`[propext, Classical.choice, Quot.sound]`, for all 71 main theorems (`gauge_holds` needs only
+`propext`).
+
+`#print axioms` alone is not enough on Lean 4.37+: with asynchronous elaboration, a theorem whose
+proof failed at a heartbeat limit can still be listed as depending on no axioms. `check.sh`
+elaborates every file with `-D Elab.async=false`, fails on any error or `sorry` in any file, and
+fails unless every line of the audit names only the three standard axioms. All 71 pass it
+(the first 55 were rebuilt this way on 2026-12-30 with Lean 4.37.0 and Mathlib `b19a33db`).
 
 ## Model as formalised
 
@@ -38,6 +46,13 @@ No `sorry`, no added axioms: `Audit.lean` reports `[propext, Classical.choice, Q
 | Symmetry | `step_scale`, `iterate_scale`, `voltages_identical` | one Euler step of the code's scheme (linear `x_s` update, clamps, adaptive `dt = clamp(1/max|v̇|)`) commutes with `α→λ²α, β→λβ, b→λb, x_l→λx_l` (floor and cap scaled), `dt` bounds `/λ`; so voltages and `x_s` agree at every step and step counts are identical | proved |
 | Symmetry | `flow_scale` | the same symmetry for the unprojected ODE with `t → t/λ` | proved |
 | Basin | `orthant_step` | if each clause has a true literal (under assignment `a`) on a variable in `I`, `sgn(a_i) v_i ≥ 1 - 2γ` on `I` and `x_s = 0`, then after one Euler step of any size `x_s` stays 0 and each `sgn(a_i) v_i` (i ∈ I) does not decrease | proved (the invariance half of SM Thm. VII.2) |
+| Gauge | `Cm_gauge`, `Ggrad_gauge`, `gauge_holds` | SM Lemma III.3: the gauge map `q_{i,m} → s_i q_{i,m}`, `v_i → s_i v_i` (`s = ±1` from any assignment `a`) leaves every `C_m` unchanged, multiplies the gradient-like term on `v_i` by `s_i` (written out as `q · C` of the clause without that literal), and sends `a` to the all-true assignment | proved |
+| Gauge | `euler_gauge` | SM Prop. VI.3 (a sketch there) for the code's step: one Euler step with clamps, linear `x_s` update, rigidity `C^p`, any `dt`, commutes with the gauge map (`v` mapped, `x_s`, `x_l` equal); every `|v̇_i|` is equal, so the adaptive `dt` is equal, and the holding literals correspond. So "WLOG `v⁰ = +1`" is exact for runs of the code | proved |
+| Gauge | `orthant_C_le`, `lemma_VII_1_second_half_false` | SM Lemma VII.1: the first half holds (every `C_m ≤ γ` in a restricted orthant). The second half is false: on `y₁` over `(y₁, y₂)`, `v = (0.9, 0.3)` has `C = 0.05 ≤ γ`, its sign vector is a solution with the proper index set `{y₁}` (SM Def. VI.2, written out), and `v` lies in no solution plane of any isolated index set | **counterexample** |
+| Converge | `basin_step`, `basin_converges`, `orthant_converges` | SM Thm. VII.2, convergence half, for the code's step: from any state of the box with `x_s = 0`, `x_l ≥ 1` and every `C_m ≤ γ` (so from every restricted orthant), step sizes `≥ d > 0`, any holding literal at ties, rigidity `C^p`, any cap: `x_s` stays 0, each clause gets `C_{k+1} ≤ max(0, C_k - dt·b·C_k^p/2)`, every voltage moves monotonically away from 0 keeping its sign, every `C_m → 0`, and `v` converges to a point with every `C_m = 0` | proved |
+| Converge | `basin_plane_false` | SM's proof of Thm. VII.2 says `v_i → v⁰_i` on the **given** proper index set `I`. False: on `y₁ ∨ y₂` from `v = (0.6, 0.7)`, `x_s = 0`, `I = {y₁}` is proper and the start is in its restricted orthant (`γ ≥ 1/5`, so the paper's `1/4`), yet on every run `v₁ = 0.6` for ever. The run reaches the plane of `{y₂}` instead | **counterexample** (to the proof; the theorem holds with "some solution face") |
+| Volume | `hasDerivAt_phi`, `Phi_det`, `euler_v_eq_phi` | in that region (`x_s = 0`), at fixed memory and holding literals, the code's voltage update is a map of each `v_i` alone; its Jacobian is diagonal and `det(I + dt J) = ∏_i (1 - dt/2 · Σ_{k held by i} p K_k C_k^{p-1})`, `K = b + ζ x_l` | proved |
+| Volume | `dphi_paper`, `abs_det_le_one`, `dphi_at_solution` | paper rigidity: factor `1 - dt/2 · Σ K` (the discrete SM Sec. X divergence), so `|det| ≤ 1` when `0 ≤ dt Σ K ≤ 4` on every variable; code rigidity `C²`: the factor is exactly 1 at a solution face, so the step stops contracting volume there | proved |
 | Divergence | `div_paper`, `div_code`, `div_xs` | `∂/∂v_i` of the rigidity term is `-K/2` (paper) and `-K·C` (code, `p = 2`); `∂ẋ_s/∂x_s = β(C - γ)` | proved |
 | Periodic | `mean_C_xl`, `mean_C_xs`, `no_periodic_unclamped` | on a closed orbit of period `T`, a clause whose `x_l` stays off its bounds has `∫₀ᵀ C = δT`, one whose `x_s` stays off its bounds has `∫₀ᵀ C = γT`; since `δ < γ`, **no periodic orbit lets any clause keep both memories unclamped for a whole period** | proved |
 | Balance | `balance`, `avg_C_free`, `tendsto_avg_C_free`, `int_C_le`, `violated_time_le`, `violated_fraction_le` | projected flow, `ẋ_l = α(C - δ)` off the floor and held at 1 while `C ≤ δ`, cap never reached, fixed `α`: total memory gained `Σ_m (x_l,m(T) - x_l,m(0)) = α Σ_m ∫ A_m`; a clause that stays off its floor has `∫₀ᵀ C = δT + (x_l(T) - x_l(0))/α`, so its time mean of `C` tends to `δ` whenever `x_l(T)/T → 0`; every clause has `∫₀ᵀ C ≤` the same bound; so the time-averaged violated fraction is at most `2δ + 2(mean x_l(T) - mean x_l(0))/(αT)` | proved |
@@ -211,8 +226,17 @@ the code's discrete step and any memory dynamics. The obvious extension, the pot
    cycle is a hybrid orbit in 31 free dimensions, with 58 changes of the minimizing literal and
    20 free `x_s` touching a bound in each period. A proof would need validated integration
    through every switch and sliding segment.
-5. **SM Lemma VII.1, second half** is false as stated: one clause `(y1)` with `v1 = 0.9` has
-   `C = 0.05 ≤ γ` but `v` is not on the solution face (by hand, not in Lean).
+5. **SM Lemma VII.1, second half** is false as stated (`lemma_VII_1_second_half_false`). The
+   earlier one-variable example `(y1)`, `v1 = 0.9` does not meet SM Def. VI.2 (an isolated index
+   set needs a non-empty free set), so the Lean example adds a free variable `y2`.
+6. **SM Thm. VII.2.** The theorem holds for the code's step, in the form "converges to a point
+   where every `C_m = 0`" (`basin_converges`), from a larger set than the SM's (any `x_s = 0` state
+   with all `C_m ≤ γ`). Its proof does not: the final step ("the restricted solution orthant is
+   unique") is not an argument, and the intermediate claim that every voltage of the given index
+   set reaches its solution value is false (`basin_plane_false`). Corollary VII.2.1 cites it, but
+   `fixed_uncapped_iff` already proves that corollary directly.
+7. **Gauge invariance (SM Prop. VI.3)** is exact for the code's discrete step, adaptive `dt`
+   included (`euler_gauge`), so results proved for the all-true solution hold for every solution.
 
 Not covered: the Euler `x_s` update's exponential variant used by the non-Euler methods, floating
 point (a power-of-two `λ` should make the symmetry exact in floats too; unproved), and the `α_m` clock.

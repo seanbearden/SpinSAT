@@ -13,3 +13,6 @@ import SpinSATProofs.WCore
 import SpinSATProofs.Pure
 import SpinSATProofs.Floor
 import SpinSATProofs.Reduction
+import SpinSATProofs.Gauge
+import SpinSATProofs.Converge
+import SpinSATProofs.Volume
