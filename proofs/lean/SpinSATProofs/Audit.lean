@@ -13,6 +13,9 @@ import SpinSATProofs.WCore
 import SpinSATProofs.Pure
 import SpinSATProofs.Floor
 import SpinSATProofs.Reduction
+import SpinSATProofs.Gauge
+import SpinSATProofs.Converge
+import SpinSATProofs.Volume
 
 #print axioms SpinSAT.Cm_mem_Icc
 #print axioms SpinSAT.stop_sound
@@ -69,3 +72,19 @@ import SpinSATProofs.Reduction
 #print axioms SpinSAT.inv_injective_defaults
 #print axioms SpinSAT.field_gap
 #print axioms SpinSAT.three_numbers_not_enough
+#print axioms SpinSAT.Cm_gauge
+#print axioms SpinSAT.gauge_holds
+#print axioms SpinSAT.Ggrad_gauge
+#print axioms SpinSAT.euler_gauge
+#print axioms SpinSAT.orthant_C_le
+#print axioms SpinSAT.lemma_VII_1_second_half_false
+#print axioms SpinSAT.basin_step
+#print axioms SpinSAT.basin_converges
+#print axioms SpinSAT.orthant_converges
+#print axioms SpinSAT.basin_plane_false
+#print axioms SpinSAT.hasDerivAt_phi
+#print axioms SpinSAT.Phi_det
+#print axioms SpinSAT.abs_det_le_one
+#print axioms SpinSAT.dphi_paper
+#print axioms SpinSAT.dphi_at_solution
+#print axioms SpinSAT.euler_v_eq_phi
