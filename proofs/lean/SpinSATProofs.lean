@@ -16,3 +16,5 @@ import SpinSATProofs.Reduction
 import SpinSATProofs.Gauge
 import SpinSATProofs.Converge
 import SpinSATProofs.Volume
+import SpinSATProofs.Lipschitz
+import SpinSATProofs.Trace

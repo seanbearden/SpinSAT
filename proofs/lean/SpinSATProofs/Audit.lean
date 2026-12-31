@@ -16,6 +16,8 @@ import SpinSATProofs.Reduction
 import SpinSATProofs.Gauge
 import SpinSATProofs.Converge
 import SpinSATProofs.Volume
+import SpinSATProofs.Lipschitz
+import SpinSATProofs.Trace
 
 #print axioms SpinSAT.Cm_mem_Icc
 #print axioms SpinSAT.stop_sound
@@ -88,3 +90,12 @@ import SpinSATProofs.Volume
 #print axioms SpinSAT.dphi_paper
 #print axioms SpinSAT.dphi_at_solution
 #print axioms SpinSAT.euler_v_eq_phi
+#print axioms SpinSAT.Lval_lipschitz
+#print axioms SpinSAT.Cm_lipschitz
+#print axioms SpinSAT.rigidity_discontinuous
+#print axioms SpinSAT.field_discontinuous
+#print axioms SpinSAT.p_product_not_metric
+#print axioms SpinSAT.Ggrad_diag_const
+#print axioms SpinSAT.gradient_diag_zero
+#print axioms SpinSAT.zero_diag_not_hurwitz
+#print axioms SpinSAT.rotation_conserves
