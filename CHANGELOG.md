@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.25](https://github.com/seanbearden/SpinSAT/compare/v0.5.24...v0.5.25) - 2026-12-31
+
+### Added
+
+- check SM Sec. IV and VIII.C in Lean
+- prove gauge invariance, basin convergence and volume factor of the Euler step in Lean
+
+### Other
+
+- state the planted threshold from Pei's full paper
+- say on which side of the Kesten-Stigum threshold a planted family lies
+- stop Codecov comments on pull requests
+
 ## [0.5.24](https://github.com/seanbearden/SpinSAT/compare/v0.5.23...v0.5.24) - 2026-12-29
 
 ### Added
