@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.26](https://github.com/seanbearden/SpinSAT/compare/v0.5.25...v0.5.26) - 2027-01-01
+
+### Other
+
+- record that the Cloud SQL server is gone and how to bring it back
+
 ## [0.5.25](https://github.com/seanbearden/SpinSAT/compare/v0.5.24...v0.5.25) - 2026-12-31
 
 ### Added
