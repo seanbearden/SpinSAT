@@ -1,12 +1,7 @@
-# Cloud SQL — Single Source of Truth (2026-03-29)
+# Cloud SQL: no server running (2026-12-31)
 
-## Instance
-- Name: `spinsat-optuna` on GCP project `spinsat`
-- IP: `34.57.20.164`
-- Tier: `db-g1-small` (0.6GB RAM, max_connections=100)
-- Region: `us-central1`
-- Backups: enabled (7-day retention, 4AM UTC)
-- Deletion protection: enabled
+The server `spinsat-optuna` was deleted on 2026-12-31. How to make one again, and where the
+copy is: `docs/database.md`.
 
 ## Databases
 1. `optuna` — Optuna study storage (existing)
@@ -25,15 +20,7 @@
 - `best_times` — view: best solve time per instance
 
 ## Connection
-```python
-import psycopg2
-pw = open('optuna_studies/.db-password-spinsat-optuna').read().strip()
-conn = psycopg2.connect(host='34.57.20.164', dbname='spinsat_benchmarks', user='benchmarks', password=pw)
-```
-Or set `SPINSAT_DB_URL` env var.
-
-## Key Rule
-Cloud SQL is the SINGLE SOURCE OF TRUTH. Local SQLite (benchmarks.db) is only for GitHub Pages dashboard export. All new runs must record to Cloud SQL first.
+Set `SPINSAT_DB_URL` to the new server's address. There is no default address in the scripts.
 
 ## Instance Hash Scheme
 - GBD hash extracted from filename prefix: `<32-char-md5>-<name>.cnf`

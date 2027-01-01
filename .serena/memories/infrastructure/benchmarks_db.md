@@ -1,7 +1,7 @@
 # Benchmarks Database (Updated 2026-03-29)
 
-## IMPORTANT: Cloud SQL is the single source of truth
-See `infrastructure/cloud_sql` memory. Local SQLite is only for GitHub Pages export.
+## IMPORTANT: no Cloud SQL server is running (since 2026-12-31)
+See `infrastructure/cloud_sql` memory and docs/database.md.
 
 ## Local SQLite (benchmarks.db)
 - Location: project root (gitignored, distributed via GitHub Releases)

@@ -24,7 +24,8 @@ python3 scripts/optuna_tune.py --campaign campaigns/<campaign>.yaml --cloud --cl
 python3 -c "
 import optuna
 pw = open('optuna_studies/.db-password-spinsat-optuna').read().strip()
-study = optuna.load_study('<study-name>', storage=f'postgresql://optuna:{pw}@34.57.20.164:5432/optuna')
+ip = '<address of the new server>'  # the old server is gone, see docs/database.md
+study = optuna.load_study('<study-name>', storage=f'postgresql://optuna:{pw}@{ip}:5432/optuna')
 print(f'{len([t for t in study.trials if t.state.name==\"COMPLETE\"])} complete')
 if study.best_trial: print(f'Best PAR-2: {study.best_value:.2f}')
 "

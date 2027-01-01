@@ -24,15 +24,11 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def get_db_url():
-    """Get database URL from env or password file."""
+    """Get database URL from the environment."""
     url = os.environ.get("SPINSAT_DB_URL")
     if url:
         return url
-    pw_file = os.path.join(PROJECT_ROOT, "optuna_studies", ".db-password-spinsat-optuna")
-    if os.path.exists(pw_file):
-        password = open(pw_file).read().strip()
-        return f"postgresql://benchmarks:{password}@34.57.20.164:5432/spinsat_benchmarks"
-    print("Error: Set SPINSAT_DB_URL or ensure optuna_studies/.db-password-spinsat-optuna exists")
+    print("Error: set SPINSAT_DB_URL, or pass --db-url (docs/database.md)")
     sys.exit(1)
 
 

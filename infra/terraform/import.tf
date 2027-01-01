@@ -25,21 +25,6 @@ import {
 }
 
 import {
-  to = google_sql_database_instance.optuna
-  id = "projects/spinsat/instances/spinsat-optuna"
-}
-
-import {
-  to = google_sql_database.optuna
-  id = "projects/spinsat/instances/spinsat-optuna/databases/optuna"
-}
-
-import {
-  to = google_sql_user.optuna
-  id = "spinsat/spinsat-optuna/optuna"
-}
-
-import {
   to = google_cloudfunctions2_function.auto_stop_vm
   id = "projects/spinsat/locations/us-central1/functions/spinsat-auto-stop-vm"
 }
