@@ -125,7 +125,9 @@ def _get_benchmarks_db_conn():
     Connection sources (tried in order):
     1. --db-url CLI arg (rewritten to target spinsat_benchmarks DB)
     2. SPINSAT_DB_URL env var
-    3. Local password file (dev machine only)
+
+    There is no built-in address: the server is made for a campaign and deleted after
+    it (docs/database.md), and an old address can belong to someone else.
     """
     import psycopg2
 
@@ -152,18 +154,6 @@ def _get_benchmarks_db_conn():
             return psycopg2.connect(db_url, connect_timeout=5)
         except Exception:
             pass
-
-    # 3. Local password file (dev machine)
-    try:
-        pw_file = PROJECT_ROOT / "optuna_studies" / ".db-password-spinsat-optuna"
-        if pw_file.exists():
-            pw = pw_file.read_text().strip()
-            return psycopg2.connect(
-                host="34.57.20.164", dbname="spinsat_benchmarks",
-                user="benchmarks", password=pw, connect_timeout=5,
-            )
-    except Exception:
-        pass
 
     return None
 

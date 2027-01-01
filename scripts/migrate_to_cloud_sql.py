@@ -6,18 +6,20 @@ script adds rows and never deletes or overwrites any. Every column that both
 databases have is copied.
 
 Usage:
-    python3 scripts/migrate_to_cloud_sql.py
+    SPINSAT_DB_URL=postgresql://... python3 scripts/migrate_to_cloud_sql.py
+
+The server is made when it is needed (docs/database.md).
 """
 import io
 import os
 import sqlite3
+import sys
 from contextlib import closing
 
 import psycopg2
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SQLITE_DB = os.path.join(PROJECT_ROOT, "benchmarks.db")
-PW_FILE = os.path.join(PROJECT_ROOT, "optuna_studies", ".db-password-spinsat-optuna")
 
 # Order matters: runs before results (foreign key)
 TABLES = ("runs", "results", "competition_results", "instance_files", "instances")
@@ -82,14 +84,14 @@ def add_missing_rows(sqlite_conn, pg_conn, table):
 
 
 def main():
-    with open(PW_FILE) as handle:
-        password = handle.read().strip()
+    db_url = os.environ.get("SPINSAT_DB_URL")
+    if not db_url:
+        sys.exit("Error: set SPINSAT_DB_URL (docs/database.md)")
     with (
         closing(sqlite3.connect(SQLITE_DB)) as sqlite_conn,
         closing(
             psycopg2.connect(
-                host="34.57.20.164", dbname="spinsat_benchmarks",
-                user="benchmarks", password=password,
+                db_url,
                 options="-c statement_timeout=0",  # no timeout
             )
         ) as pg_conn,

@@ -194,13 +194,13 @@ python3 scripts/benchmark_suite.py --suite ... --record --tag ...
 
 ### Data Storage
 
-**Cloud SQL is the single source of truth.** All benchmark results, competition reference data, and instance metadata live in the `spinsat_benchmarks` database on Cloud SQL (`34.57.20.164`). Local SQLite (`benchmarks.db`) is only for GitHub Pages dashboard export.
+**There is no database server running.** The Cloud SQL server was deleted on 2026-12-31 to save its idle cost; a checked copy of both databases is in `gs://spinsat-results/cloud-sql-copy-2026-12-31/`. Optuna tuning needs a server: make one, load the copy, and delete it after the campaign (`docs/database.md`). The dashboard and benchmark runs use SQLite (`benchmarks.db`) and need no server.
 
 ```bash
-# Initialize Cloud SQL schema (one-time)
+# Initialize the schema on a new server (SPINSAT_DB_URL set)
 python3 scripts/init_benchmarks_pg.py
 
-# Migrate local SQLite to Cloud SQL
+# Add local SQLite rows to it (SPINSAT_DB_URL set)
 python3 scripts/migrate_to_cloud_sql.py
 
 # Local SQLite for dashboard (download from release or export from Cloud SQL)
@@ -247,7 +247,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 ### Competition Reference Data
 
-All competition data is in Cloud SQL `spinsat_benchmarks.competition_results` (153K rows):
+All competition data is in the copy of `spinsat_benchmarks`, table `competition_results` (153K rows):
 
 | Source | Instances | Solvers | Families |
 |--------|-----------|---------|----------|
@@ -485,7 +485,7 @@ git push
 
 ### Critical Operational Rules (also in Serena memories)
 
-1. **Cloud SQL is single source of truth** — all experiments record to Cloud SQL first. Local SQLite is only for GitHub Pages dashboard export.
+1. **No Cloud SQL server is running** — make one for an Optuna campaign, copy its data out, then delete it (`docs/database.md`).
 2. **NEVER run experiments locally** — all benchmarks run on GCP cloud VMs. Local is only for quick smoke tests (1-2 instances, <10s).
 3. **NEVER compare PAR-2 across different instance families** — apples to apples only. barthel PAR-2 vs qhid PAR-2 is meaningless.
 4. **Always rebuild BOTH binaries before cloud work** — `cargo build --release && cargo build --release --target x86_64-unknown-linux-musl`

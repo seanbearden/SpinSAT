@@ -1,5 +1,8 @@
 # ---------------------------------------------------------------------------
 # Cloud SQL — Optuna shared storage
+#
+# The server was deleted on 2026-12-31 after a checked copy was made (docs/database.md).
+# `terraform apply` makes a new, empty one that costs about $28 a month while it runs.
 # ---------------------------------------------------------------------------
 
 resource "google_sql_database_instance" "optuna" {
